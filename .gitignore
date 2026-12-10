@@ -1,0 +1,9 @@
+# 실험 원본 로그·작업 공간 기록 (관리자 로컬 보관)
+results/raw/
+
+# Python
+__pycache__/
+*.pyc
+
+# 로컬 전용 설정
+.claude/settings.local.json
