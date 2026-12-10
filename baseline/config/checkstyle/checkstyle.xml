@@ -1,0 +1,49 @@
+<?xml version="1.0"?>
+<!DOCTYPE module PUBLIC
+    "-//Checkstyle//DTD Checkstyle Configuration 1.3//EN"
+    "https://checkstyle.org/dtds/configuration_1_3.dtd">
+<!-- 공통 코드 규칙. 들여쓰기 방식(탭/공백)은 강제하지 않는다. -->
+<module name="Checker">
+  <property name="charset" value="UTF-8"/>
+  <property name="severity" value="error"/>
+  <module name="NewlineAtEndOfFile"/>
+  <module name="FileLength"><property name="max" value="500"/></module>
+  <module name="TreeWalker">
+    <!-- import -->
+    <module name="AvoidStarImport"/>
+    <module name="RedundantImport"/>
+    <module name="UnusedImports"/>
+    <!-- 이름 -->
+    <module name="TypeName"/>
+    <module name="MethodName"/>
+    <module name="MemberName"/>
+    <module name="ParameterName"/>
+    <module name="LocalVariableName"/>
+    <module name="ConstantName"/>
+    <module name="PackageName"><property name="format" value="^[a-z]+(\.[a-z][a-z0-9]*)*$"/></module>
+    <!-- 블록·구문 -->
+    <module name="NeedBraces"/>
+    <module name="EmptyBlock"><property name="option" value="TEXT"/></module>
+    <module name="EmptyCatchBlock"/>
+    <module name="MissingSwitchDefault"/>
+    <module name="FallThrough"/>
+    <module name="OneStatementPerLine"/>
+    <module name="MultipleVariableDeclarations"/>
+    <module name="SimplifyBooleanExpression"/>
+    <module name="SimplifyBooleanReturn"/>
+    <module name="StringLiteralEquality"/>
+    <module name="EqualsHashCode"/>
+    <module name="ModifiedControlVariable"/>
+    <module name="UpperEll"/>
+    <!-- 출력·예외 -->
+    <module name="Regexp">
+      <property name="format" value="System\.(out|err)\.print|\.printStackTrace\(\)"/>
+      <property name="illegalPattern" value="true"/>
+      <property name="message" value="System.out/err, printStackTrace() 대신 로거를 쓴다."/>
+    </module>
+    <module name="IllegalCatch"><property name="illegalClassNames" value="Throwable, Error"/></module>
+    <!-- 크기 -->
+    <module name="MethodLength"><property name="max" value="80"/></module>
+    <module name="ParameterNumber"><property name="max" value="7"/></module>
+  </module>
+</module>

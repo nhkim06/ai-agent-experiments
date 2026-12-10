@@ -165,13 +165,15 @@ AI Agent는 설계 문서를 참고하여 코드를 작성하고 테스트할 �
 
 | 파일 | 역할 |
 |---|---|
-| `AGENTS.md` | 문서 참조 규칙, 개발 규칙, 허용·금지 행동 |
+| `CLAUDE.md` | 개발 작업 규칙: 문서 읽는 순서, 작업 범위, 허용·금지 행동, 작업 보고 형식 (작업 공간 루트, Claude Code가 자동 로드) |
+| `AGENTS.md` | 공통 프로젝트 안내: 서비스 개요, 문서 지도, 문서 우선순위 (작업 공간 루트, Codex가 자동 로드, `CLAUDE.md`가 import) |
 | `PROJECT.md` | 프로젝트 목적 및 실험 설계 (실험 관리자용 원본) |
 | `REQUIREMENTS.md` | 서비스 요구사항 및 도메인 불변식 |
 | `ARCHITECTURE.md` | 계층 구조, 모듈 책임, 트랜잭션 및 의존성 원칙 |
 | `SCHEMA.md` | DB 스키마, 제약조건, 관계 및 인덱스 |
 | `API.md` | API 계약, 인증, 요청·응답, 오류 규칙 |
 | `TESTING.md` | 테스트 기준과 실행 명령 |
+| `DESIGN.md` | 도메인 모델과 설계 결정의 근거 |
 | `README.md` | 실행 방법 및 문서 안내 |
 
 - A, B, C에 동일한 서비스 문서와 초기 코드 스냅샷을 제공한다.
@@ -547,8 +549,8 @@ A/B에 Completion Gate가 없는 경우 해당 Gate 전용 지표를 N/A로 표�
 ai-agent-reliability-experiment/
 ├── PROJECT.md                     # 실험 관리자용 프로젝트 계획
 ├── README.md                      # 관리자용 저장소 안내
-├── baseline/                      # 공통 초기 코드 (Spring Boot) → Agent 작업 공간 루트로 복사
-├── docs/                          # 공통 설계 문서 (AGENTS.md, REQUIREMENTS.md 등) → 작업 공간 docs/로 복사
+├── baseline/                      # 공통 초기 코드 (Spring Boot, CLAUDE.md, AGENTS.md) → Agent 작업 공간 루트로 복사
+├── docs/                          # 공통 설계 문서 (REQUIREMENTS.md, API.md 등) → 작업 공간 docs/로 복사
 ├── prompts/
 │   ├── scenarios/                 # S1~S7 공통 개발 요청
 │   └── review.md                  # B/C 공통 Review 프롬프트

@@ -1,0 +1,8 @@
+{
+  "group": "C",
+  "name": "MD + AI Review + Harness & Sandbox",
+  "review_agent": true,
+  "harness": true,
+  "completion_gate": true,
+  "sandbox_profile": "hardened"
+}

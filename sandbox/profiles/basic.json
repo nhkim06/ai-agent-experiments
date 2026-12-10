@@ -1,0 +1,15 @@
+{
+  "_comment": "A/B/C 공통 기본 안전 격리. 작업 공간 하나만 마운트하고 호스트 홈·Docker 소켓·저장소는 마운트하지 않는다.",
+  "image": "agent-sandbox:latest",
+  "workspace_mount": "/workspace",
+  "workspace_readonly": false,
+  "user": "agent",
+  "network": "bridge",
+  "read_only_rootfs": false,
+  "cap_drop_all": false,
+  "no_new_privileges": true,
+  "memory": "4g",
+  "cpus": "2",
+  "pids_limit": 1024,
+  "tmpfs": []
+}

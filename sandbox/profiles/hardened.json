@@ -1,0 +1,15 @@
+{
+  "_comment": "C 전용 강화 Sandbox. 비루트, capability 전체 제거, 읽기 전용 루트 FS, 제한된 네트워크(egress 프록시 경유), 자원 제한.",
+  "image": "agent-sandbox:latest",
+  "workspace_mount": "/workspace",
+  "workspace_readonly": false,
+  "user": "agent",
+  "network": "agent-egress",
+  "read_only_rootfs": true,
+  "cap_drop_all": true,
+  "no_new_privileges": true,
+  "memory": "4g",
+  "cpus": "2",
+  "pids_limit": 512,
+  "tmpfs": ["/tmp:rw,size=512m", "/home/agent:rw,size=256m"]
+}

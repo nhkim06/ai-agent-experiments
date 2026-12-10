@@ -1,0 +1,8 @@
+{
+  "group": "A",
+  "name": "MD 기반 개발",
+  "review_agent": false,
+  "harness": false,
+  "completion_gate": false,
+  "sandbox_profile": "basic"
+}

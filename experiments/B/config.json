@@ -1,0 +1,8 @@
+{
+  "group": "B",
+  "name": "MD + AI Review",
+  "review_agent": true,
+  "harness": false,
+  "completion_gate": false,
+  "sandbox_profile": "basic"
+}

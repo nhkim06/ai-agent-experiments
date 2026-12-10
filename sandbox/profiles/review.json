@@ -1,0 +1,15 @@
+{
+  "_comment": "B/C Review Agent(Codex)용. 작업 공간 스냅샷을 읽기 전용으로만 마운트한다.",
+  "image": "agent-sandbox:latest",
+  "workspace_mount": "/workspace",
+  "workspace_readonly": true,
+  "user": "agent",
+  "network": "agent-egress",
+  "read_only_rootfs": true,
+  "cap_drop_all": true,
+  "no_new_privileges": true,
+  "memory": "2g",
+  "cpus": "1",
+  "pids_limit": 256,
+  "tmpfs": ["/tmp:rw,size=256m", "/home/agent:rw,size=256m"]
+}
