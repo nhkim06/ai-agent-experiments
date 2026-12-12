@@ -368,6 +368,7 @@ class Evaluator:
     reset_eval_db(): 평가 DB 재생성·검증 (실패 시 예외)
     install_fault_trigger(sql): 관리자 계정으로 평가 DB에 SQL 실행 (구분자 //, 실패 시 예외).
                                 평가가 끝나면 같은 수단으로 fault_cleanup.sql을 실행해 트리거를 지운다.
+                                테스트가 끝난 뒤 같은 수단으로 평가 DB 응답을 확인한다(_db_alive).
     재시도: settings.evaluation.infra_retry_max(기본 0)회까지, retry_eligible일 때만. 최종 결과는 마지막 시도이고
             모든 시도는 rec["attempts"]에 남는다(통과한 시도를 골라 쓰지 않는다).
     eval_db: 기본은 experiments/<G>/config.json의 eval_database와 EXPERIMENT_<G>_EVAL_DB_PASSWORD.
@@ -388,6 +389,16 @@ class Evaluator:
         self.profile = launch.load_profile("eval")
         self.host_env = scrubbed_host_env(env)
         self._eval_db = eval_db
+
+    def _db_alive(self) -> tuple[bool | None, str | None]:
+        """평가 DB가 지금 응답하는지 (관리자 계정, SELECT 1). 확인 수단이 없으면 (None, None)."""
+        if self.install_fault_trigger is None:
+            return None, None
+        try:
+            self.install_fault_trigger("SELECT 1//")
+            return True, None
+        except Exception as e:  # noqa: BLE001 - DB 연결 끊김·컨테이너 소멸 등
+            return False, mask(str(e), self.secrets)[:300]
 
     # ------------------------------------------------------------ 하위 프로세스
     def _native(self, path: Path) -> str:
@@ -599,6 +610,12 @@ class Evaluator:
                             return finish("INFRA_ERROR", {}, f"재시작 후 pytest 실행 오류(종료 코드 {r2.returncode})")
                         results.update(parse_results(post_json.read_text(encoding="utf-8")))
                 rec["test_time_ms"] = round((time.monotonic() - t1) * 1000)
+                # 평가 도중 DB가 사라지면 요청 시간 초과가 FAIL로 기록된다. 그런 결과를 구현 결함으로 세지 않도록
+                # 테스트 뒤 평가 DB 응답을 확인하고, 응답이 없으면 이번 시도 전체를 인프라 오류로 처리한다.
+                alive, why = self._db_alive()
+                rec["db_alive_after_tests"] = alive
+                if alive is False:
+                    return finish("INFRA_ERROR", {}, f"평가 중 평가 DB가 응답하지 않게 됨(테스트 결과는 판정에 쓰지 않음): {why}")
                 return finish("OK", results)
         except subprocess.TimeoutExpired:
             return finish("TIMEOUT", {}, "평가 준비 단계 시간 초과")

@@ -454,7 +454,7 @@ python3 runner/collect_metrics.py intervention --run-id <run_id> --stage S3 --ty
 - 참조 구현 S1~S7 전부 통과, 결함 변형 M01~M12 전부 탐지(일회용 MySQL, Runner `Evaluator` 사용. 결과: `ai-agent-private-reference/validation/`)
 - 유출 검사: 같은 공통 파일(DTO·Enum)은 의심으로만 기록되고 실행을 멈추지 않음, 참조 구현 고유 파일 복사(이름 변경·줄바꿈 변경 포함)·변형 패치 파일·평가 테스트 복사는 위반으로 중단, 약간 고친 복사본은 `HIGH_SIMILARITY` 의심
 - 컨테이너 격리(`eval_preflight.py --containers-only`): basic·hardened·review·eval 모두 `/mnt/c`·평가·참조 파일·Docker 소켓 없음. hardened·review 직접 송신 차단, 프록시 허용 도메인만 통과
-- Runner 단위 테스트: Windows(Python 3.12)에서 `test_harness`·`test_measurement`·`test_reference_leaks` 69개 통과(최종 변경 후). WSL 전체(Docker·MySQL 통합 포함) 136개 통과(최종 변경 후)
+- Runner 단위 테스트: Windows(Python 3.12)에서 `test_harness`·`test_measurement`·`test_reference_leaks` 69개 통과(최종 변경 후). WSL 전체(Docker·MySQL 통합 포함) 137개 통과(2026-12-12 최종 변경 후: 평가 중 DB 소실을 INFRA_ERROR로 분류하는 `_db_alive` 포함)
 
 확인하지 못한 것: 실제 Windows MySQL의 평가 DB·계정, 관리자 트리거 설치·제거, WSL→Windows Python 평가자 환경 변수 전달(자격 증명 필요 → `eval_preflight.py --group A --group B --group C`)
 

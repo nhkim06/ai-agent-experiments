@@ -313,6 +313,30 @@ class FalseCompletionTest(unittest.TestCase):
         self.assertEqual((rec["outcome"], rec["retries"]), ("TIMEOUT", 1))  # 최대 1회
         self.assertEqual(len(seq), 1)
 
+    def test_db_lost_during_tests_is_infra_not_defect(self):
+        """평가 중 DB가 사라져 응답 시간 초과(FAIL)가 난 경우: DB 응답 확인이 실패하면 시도 전체가 INFRA_ERROR."""
+        ev = evaluate.Evaluator.__new__(evaluate.Evaluator)
+        ev.secrets = ["pw-secret"]
+        ev.install_fault_trigger = None
+        self.assertEqual(ev._db_alive(), (None, None))  # 확인 수단이 없으면 판단하지 않는다
+        seen = []
+        ev.install_fault_trigger = seen.append
+        self.assertEqual(ev._db_alive(), (True, None))
+        self.assertEqual(seen, ["SELECT 1//"])  # 읽기 전용 확인만 한다
+
+        def gone(sql):
+            raise RuntimeError("No such container: evalverify-mysql (pw-secret)")
+        ev.install_fault_trigger = gone
+        alive, why = ev._db_alive()
+        self.assertFalse(alive)
+        self.assertNotIn("pw-secret", why)
+        # _attempt가 돌려주는 기록: 테스트 결과를 버리고 INFRA_ERROR → 결함 아님, 재시도 대상
+        lost = {"status": "INFRA_ERROR", **evaluate.summarize(["PER01", "PER02"], {})}
+        self.assertEqual(evaluate.outcome(lost), "INFRA_ERROR")
+        self.assertIsNone(evaluate.actual_success(lost))
+        self.assertIsNone(evaluate.false_completion(True, evaluate.actual_success(lost)))
+        self.assertTrue(evaluate.retry_eligible(lost))
+
     def test_eval_version_pin(self):
         tmp = Path(tempfile.mkdtemp())
         try:

@@ -13,3 +13,8 @@ __pycache__/
 .env*
 secrets/
 *.cnf
+
+# 임시·이전 시험 기록 (Runner가 읽지 않음. 설정은 runner/run_settings.json)
+/run_settings.json
+/logs/
+/test-project/

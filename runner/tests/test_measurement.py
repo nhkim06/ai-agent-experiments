@@ -223,7 +223,9 @@ class StageRunTest(unittest.TestCase):
         subprocess.run(g + ["commit", "-qm", "base"], cwd=self.ws, check=True)
         self.baseline = subprocess.run(["git", "rev-parse", "HEAD"], cwd=self.ws, capture_output=True,
                                        text=True, check=True).stdout.strip()
-        self.pin(baseline_commit=self.baseline)  # 본 실험 고정값을 가짜 baseline으로
+        # 본 실험 고정값을 가짜 baseline으로. 평가 버전은 실제 저장소의 고정값(실제 평가 프로젝트 기준)과 관계없이
+        # 미고정에서 시작한다(가짜 평가 프로젝트의 버전은 다르다. 고정 검사는 아래 테스트가 직접 한다)
+        self.pin(baseline_commit=self.baseline, eval_version=None)
         self.eval_dir = self.tmp / "private-eval"
         (self.eval_dir / "tests").mkdir(parents=True)
         (self.eval_dir / "conftest.py").write_text("# conftest\n", encoding="utf-8")
