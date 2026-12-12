@@ -1,0 +1,12 @@
+# /etc/codex/config.toml (이미지에 포함, Codex의 시스템 설정 계층)
+# 모든 실험군·Review 공통: 사용 통계·피드백 전송과 OTel 내보내기를 끈다. 비밀값은 넣지 않는다.
+# 키 이름은 codex-cli 0.174.0에서 --strict-config로 확인했다(모르는 키는 로드 오류).
+
+[analytics]
+enabled = false
+
+[feedback]
+enabled = false
+
+[otel]
+exporter = "none"

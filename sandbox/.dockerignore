@@ -1,0 +1,4 @@
+# 이미지에 필요한 파일만 빌드 컨텍스트로 보낸다 (baseline은 --build-context로 별도 전달)
+*
+!resolve-all.init.gradle
+!codex-config.toml

@@ -1,0 +1,22 @@
+{
+  "_comment": "외부 평가 전용(A/B/C 동일). 단계 스냅샷 복사본으로 앱을 빌드·실행하고, 평가 DB에만 접속한다. Agent·AI 인증·개발/테스트 DB 정보는 넘기지 않으며, 평가 코드는 마운트하지 않는다(평가기는 호스트에서 HTTP로만 접근).",
+  "image": "agent-sandbox:1.2.0",
+  "workspace_mount": "/workspace",
+  "workspace_readonly": false,
+  "user": "agent",
+  "network": "bridge",
+  "read_only_rootfs": true,
+  "cap_drop_all": true,
+  "no_new_privileges": true,
+  "memory": "4g",
+  "cpus": "2",
+  "pids_limit": 1024,
+  "tmpfs": [
+    "/tmp:rw,size=512m",
+    "/home/agent:rw,size=256m,uid=1000,gid=1000,mode=0700"
+  ],
+  "host_gateway": true,
+  "publish": ["127.0.0.1::8080"],
+  "gradle_home_volume": "/opt/gradle-home",
+  "agent_uid": 1000
+}

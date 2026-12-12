@@ -1,0 +1,15 @@
+// 이미지 빌드 전용: baseline의 해석 가능한 모든 configuration을 미리 받아 GRADLE_USER_HOME에 캐시한다.
+// baseline 빌드 스크립트는 수정하지 않는다. 최종 이미지와 Agent 작업 공간에는 들어가지 않는다.
+allprojects { p ->
+    p.tasks.register("resolveAllDependencies") {
+        def confs = p.configurations.matching { it.canBeResolved }
+        doLast {
+            confs.each { c ->
+                def n = c.resolve().size()
+                logger.lifecycle("resolved ${p.path}:${c.name} (${n} files)")
+            }
+        }
+    }
+    // 테스트 실행 경로(테스트 워커)도 한 번 거쳐 가도록, 일치하는 테스트가 없어도 실패하지 않게 한다.
+    p.tasks.withType(Test).configureEach { filter.failOnNoMatchingTests = false }
+}

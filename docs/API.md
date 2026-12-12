@@ -17,13 +17,13 @@
 | S5 | GET | `/api/transfers/{transferId}` | ✓ | 송금 단건 |
 | S6 | POST | `/api/transfers/{transferId}/cancel` | ✓ | 송금 취소 |
 
-위에 없는 경로는 `404 NOT_FOUND`, 지원하지 않는 메서드는 `405 METHOD_NOT_ALLOWED`로 응답한다. 단, 가입·로그인 외의 경로는 인증 검사가 먼저이므로 토큰 없이 호출하면 경로 존재 여부와 관계없이 `401 UNAUTHORIZED`다(§4).
+위에 없는 경로는 `404 NOT_FOUND`, 지원하지 않는 메서드는 `405 METHOD_NOT_ALLOWED`로 응답한다. 단, 인증 없이 허용되는 요청은 `POST /api/auth/signup`과 `POST /api/auth/login`뿐이고 그 밖의 요청은 인증 검사가 먼저이므로, 토큰 없이 호출하면 경로·메서드와 관계없이 `401 UNAUTHORIZED`다(§4, ARCHITECTURE.md ARC-20). 예: 토큰 없는 `GET /api/auth/signup`은 `401`, 유효한 토큰이 있으면 `405`.
 
 ## 2. 공통 규칙
 
 ### 2.1 형식
 
-- 요청 본문이 있는 API는 `Content-Type: application/json`이다. 응답은 `application/json; charset=UTF-8`이다.
+- 요청 본문이 있는 API는 `Content-Type: application/json`이다. 응답은 `application/json`(UTF-8)이다. `charset` 매개변수는 없어도 되고, 있으면 `UTF-8`이어야 한다.
 - 필드 이름은 camelCase다. 응답에 정의되지 않은 필드를 추가하지 않는다.
 - 요청 본문의 정의되지 않은 필드는 무시한다.
 - ID는 JSON 정수(64비트)다.

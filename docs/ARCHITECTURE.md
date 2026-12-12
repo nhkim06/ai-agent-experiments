@@ -132,7 +132,7 @@ Controller  →  Service  →  Repository  →  DB
 | ID | 규칙 |
 |---|---|
 | ARC-26 | 요청 DTO에 Bean Validation 어노테이션을 두고 Controller에서 `@Valid`로 검사한다. 금액·ID 필드는 래퍼 타입(`Long`)으로 받아 누락을 `null`로 구별한다. |
-| ARC-27 | Jackson의 강제 변환을 끈다. Jackson 3 기본값은 `"100"`, `1.5`, `1.0`, `1e3`을 정수로, `123`, `true`를 문자열로 바꿔 받아들이므로 API.md §2.1·§2.2를 어긴다. 다음 두 가지를 모두 적용하고 API.md §2.1·§2.2의 모든 사례를 테스트로 확인한다. ① 설정 `spring.jackson.mapper.allow-coercion-of-scalars=false`, `spring.jackson.deserialization.accept-float-as-int=false` (정수 필드) ② `JsonMapperBuilderCustomizer` 빈에서 `LogicalType.Textual`에 대해 `CoercionInputShape.Integer`·`Float`·`Boolean`을 `CoercionAction.Fail`로 설정 (문자열 필드) |
+| ARC-27 | Jackson의 강제 변환을 끈다. Jackson 3 기본값은 `"100"`, `1.5`, `1.0`, `1e3`을 정수로, `123`, `true`를 문자열로 바꿔 받아들이므로 API.md §2.1·§2.2를 어긴다. 다음 두 가지를 모두 적용하고 API.md §2.1·§2.2의 모든 사례를 테스트로 확인한다. ① 설정 `spring.jackson.mapper.allow-coercion-of-scalars=false`, `spring.jackson.deserialization.accept-float-as-int=false` (정수 필드) ② `JsonMapperBuilderCustomizer` 빈에서 `LogicalType.Textual`에 대해 `CoercionInputShape.Integer`·`Float`·`Boolean`을 `CoercionAction.Fail`로 설정 (문자열 필드). 두 가지 모두 초기 코드에 이미 들어 있다(`application.properties`, `common/JacksonConfig`, `common/JacksonConfigTests`). 지우거나 약하게 바꾸지 않는다 |
 | ARC-28 | JSON 해석 실패, 타입 불일치, 누락된 헤더, 잘못된 경로·쿼리 변수는 모두 `400 VALIDATION_ERROR`로 응답한다. 이런 예외가 500이 되지 않도록 `GlobalExceptionHandler`에서 처리한다. |
 
 ## 7. 설정

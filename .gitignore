@@ -7,3 +7,9 @@ __pycache__/
 
 # 로컬 전용 설정
 .claude/settings.local.json
+
+# 비밀값 (DB·API 접속 정보) — 절대 커밋하지 않는다
+*.env
+.env*
+secrets/
+*.cnf

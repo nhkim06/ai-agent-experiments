@@ -1,0 +1,8 @@
+# 모델 API
+.anthropic.com
+.openai.com
+.chatgpt.com
+# Maven/Gradle 의존성 (가능하면 이미지에 미리 받아 두고 이 목록은 줄인다)
+repo.maven.apache.org
+repo1.maven.org
+.gradle.org

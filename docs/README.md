@@ -20,23 +20,21 @@ Java 21 · Spring Boot 4.2.x · Spring Security · Spring Data JPA · Flyway · 
 
 ## 실행
 
-필요한 것: JDK 21, MySQL 8.4 (또는 Docker).
+필요한 것: JDK 21, MySQL 8.4.
+
+접속 정보와 비밀값은 환경 변수로만 주입한다. `application.properties`에 기본값이 없으므로 `DB_URL`이 없으면 애플리케이션이 시작되지 않는다.
+
+| 환경 변수 | 용도 | 예시 |
+|---|---|---|
+| `DB_URL` | 애플리케이션 DB | `jdbc:mysql://localhost:3306/<DB 이름>` |
+| `DB_USERNAME`, `DB_PASSWORD` | 애플리케이션 DB 계정 | |
+| `JWT_SECRET` | JWT 서명 키 (32바이트 이상) | |
+| `TEST_DB_URL`, `TEST_DB_USERNAME`, `TEST_DB_PASSWORD` | 테스트 DB (없으면 Testcontainers) | [TESTING.md](TESTING.md#3-테스트-db) |
 
 ```bash
-# 로컬 MySQL (예시)
-docker run -d --name point-mysql -p 3306:3306 \
-  -e MYSQL_ROOT_PASSWORD=root -e MYSQL_DATABASE=point mysql:8.4
-
-export DB_URL='jdbc:mysql://localhost:3306/point'
-export DB_USERNAME=root
-export DB_PASSWORD=root
-export JWT_SECRET='32바이트 이상의 임의 문자열'
-
 ./gradlew bootRun     # 실행 (Flyway가 스키마를 만든다)
 ./gradlew check       # 테스트 + 정적 분석
 ```
-
-테스트 DB 설정은 [TESTING.md](TESTING.md#3-테스트-db)를 참고한다.
 
 ## 문서
 

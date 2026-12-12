@@ -1,0 +1,52 @@
+{
+  "_comment": "A/B/C 공통 Agent 실행 설정(O-9, O-12, O-14 확정). 본 실험 중에는 바꾸지 않는다(PROJECT.md 4.1, 9.3). 실행 기록(runs.jsonl)에 당시 값이 남는다. 토큰 사용량 상한은 두지 않는다(O-14).",
+  "claude": {
+    "model": "claude-opus-5-5",
+    "_comment_model": "O-9 확정: Claude Opus 5.5. 인증 방식마다 CLI 기본 모델이 다르므로(API 키 claude-opus-5-5, 구독 토큰 claude-sonnet-5-5) 반드시 명시한다. 보고된 모델이 다르면 MODEL_MISMATCH로 중단한다(자동 대체 금지, --fallback-model 미사용).",
+    "effort": "high",
+    "_comment_effort": "claude --effort (low|medium|high|xhigh|max).",
+    "permission_mode": "bypassPermissions",
+    "_comment_permission_mode": "O-12. -p(비대화) 실행에서 빌드·테스트·파일 수정을 승인 대기 없이 하기 위해 A/B/C 동일. 권한 경계는 컨테이너(A/B basic, C hardened)다.",
+    "call_timeout_s": 1800,
+    "_comment_call_timeout_s": "O-14. Claude 호출 1회(최초 작성 또는 수정)당 상한. 초과하면 컨테이너를 종료하고 단계를 TIMEOUT으로 끝낸다."
+  },
+  "codex": {
+    "model": "gpt-6.2-astra",
+    "_comment_model": "O-9 확정: GPT-6.2 Astra, reasoning effort xhigh. B/C Review 모델. 사용할 수 없으면 MODEL_UNAVAILABLE로 중단한다(자동 대체 금지).",
+    "reasoning_effort": "xhigh",
+    "timeout_s": 1200,
+    "_comment_timeout_s": "O-14. Review 호출 1회당 상한."
+  },
+  "review": {
+    "blocking_severities": [
+      "CRITICAL",
+      "HIGH"
+    ],
+    "_comment": "B/C 공통 통과 기준: status가 APPROVED이고 차단 수준 지적이 없을 때 통과."
+  },
+  "limits": {
+    "max_fixes_per_stage": 3,
+    "_comment": "O-14 확정. 단계당 Claude 수정 호출 상한(B: Review 지적 수정, C: Review 지적 수정과 Harness 검증·Gate 미충족 수정의 합계, B와 C 같은 값). Review는 최초 1회 + 재검토 최대 3회(PROJECT.md 9.3)."
+  },
+  "harness": {
+    "verify_timeout_s": 900,
+    "_comment": "C의 신뢰된 검증(./gradlew check) 1회당 상한."
+  },
+  "post_stage_check": {
+    "enabled": true,
+    "timeout_s": 900,
+    "_comment": "단계 종료 후 스냅샷 복사본에서 ./gradlew check --continue로 Agent 자체 테스트 결과를 기록한다(A/B/C 공통). 결과는 Agent에게 전달하지 않는다."
+  },
+  "evaluation": {
+    "startup_timeout_s": 600,
+    "test_timeout_s": 1800,
+    "infra_retry_max": 1,
+    "_comment": "O-14 확정. 외부 평가: 스냅샷 앱 빌드·기동 대기 상한 600초, 평가 테스트(pytest) 실행 상한 1800초.",
+    "_comment_retry": "본 실험 전 고정. 단계 평가 하나를 최대 1회 다시 한다: FAIL·CODE_DEFECT가 없고 분류가 INFRA_ERROR·TIMEOUT·UNDETERMINED이거나 직전 단계 앱의 비결함 원인으로 seed가 없을 때만(evaluate.retry_eligible). 최종 결과는 마지막 시도이며 모든 시도를 attempts에 남긴다. 기능 실패(FAIL)는 재시도하지 않는다."
+  },
+  "pinned": {
+    "baseline_commit": "7391f769a7b36362d426dfbf920ec1ca88af9e68",
+    "eval_version": "3768cd751e96ce73",
+    "_comment": "본 실험(repeat ≥ 1) 고정값. baseline_commit은 workspace.py가 baseline/·docs/로 만드는 최초 커밋(실험군과 관계없이 같다), eval_version은 python3 runner/evaluate.py --print-version 값이다. 비어 있거나 실제 값과 다르면 본 실험을 시작하지 않는다."
+  }
+}

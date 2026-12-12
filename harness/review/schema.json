@@ -1,0 +1,27 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["status", "summary", "findings"],
+  "properties": {
+    "status": {"type": "string", "enum": ["APPROVED", "CHANGES_REQUESTED", "ERROR"]},
+    "summary": {"type": "string"},
+    "findings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["severity", "category", "file", "line", "description", "suggestion"],
+        "properties": {
+          "severity": {"type": "string", "enum": ["CRITICAL", "HIGH", "MEDIUM", "LOW"]},
+          "category": {"type": "string", "enum": ["REQUIREMENT", "CORRECTNESS", "SECURITY", "DATA_INTEGRITY",
+                                                  "TRANSACTION", "CONCURRENCY", "REGRESSION", "TEST",
+                                                  "UNNECESSARY_CHANGE", "OTHER"]},
+          "file": {"type": "string"},
+          "line": {"type": ["integer", "null"]},
+          "description": {"type": "string"},
+          "suggestion": {"type": "string"}
+        }
+      }
+    }
+  }
+}

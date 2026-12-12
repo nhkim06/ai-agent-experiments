@@ -1,0 +1,48 @@
+# C 실험군(hardened)·Review 프로파일용 제한 네트워크.
+#
+#   agent-egress (internal) ── Agent 컨테이너 (sandbox/launch.py가 --network agent-egress로 연결)
+#        │
+#        ├─ egress-proxy : 허용 목록 도메인으로만 HTTPS 중계 (squid, 3128)
+#        └─ db-relay     : MySQL 3306만 호스트로 중계 (socat). 별칭 host.docker.internal
+#
+# agent-egress는 internal 네트워크라 인터넷·호스트로 직접 나갈 수 없다. 나가는 길은 위 두 컨테이너뿐이다.
+# db-relay에 host.docker.internal 별칭을 붙여, C도 A/B와 같은 DB_URL(host.docker.internal:3306)을 쓴다.
+#
+# 사용:
+#   docker compose -f sandbox/egress/compose.yaml up -d
+#   docker compose -f sandbox/egress/compose.yaml logs -f egress-proxy   # 허용·차단 기록
+#   docker compose -f sandbox/egress/compose.yaml down
+
+name: agent-egress
+
+services:
+  egress-proxy:
+    # ubuntu/squid:latest (Ubuntu 24.04 기반) 2026-12-11 확인 digest로 고정
+    image: ubuntu/squid@sha256:6a097f68bae708cedbabd6188d68c7e2e7a38cedd05a176e1cc0ba29e3bbe029
+    restart: unless-stopped
+    volumes:
+      - ./squid.conf:/etc/squid/squid.conf:ro
+      - ./allowed_domains.txt:/etc/squid/allowed_domains.txt:ro
+    networks:
+      agent-egress:
+        aliases: [egress-proxy]
+      egress-out: {}
+
+  db-relay:
+    # alpine/socat:latest 2026-12-11 확인 digest로 고정
+    image: alpine/socat@sha256:0e7fa20211dba39c1759e602901c4b0121a17ab626cdce7f2c001ad73a5f6771
+    restart: unless-stopped
+    command: ["TCP-LISTEN:3306,fork,reuseaddr", "TCP:host.docker.internal:3306"]
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    networks:
+      agent-egress:
+        aliases: [host.docker.internal, db-relay]
+      egress-out: {}
+
+networks:
+  agent-egress:
+    name: agent-egress
+    internal: true
+  egress-out:
+    name: agent-egress-out

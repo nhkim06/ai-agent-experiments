@@ -4,5 +4,32 @@
   "review_agent": true,
   "harness": false,
   "completion_gate": false,
-  "sandbox_profile": "basic"
+  "sandbox_profile": "basic",
+  "database": {
+    "_comment": "개발 DB: Agent가 앱을 실행할 때 쓰는 DB(DB_URL). Runner가 실행마다 재생성한다. 비밀번호 값은 기록하지 않고 호스트 환경 변수에서 읽는다.",
+    "name": "ai_agent_test_b",
+    "username": "experiment_b",
+    "account_host": "localhost",
+    "password_env": "EXPERIMENT_B_DB_PASSWORD",
+    "url_host": "jdbc:mysql://localhost:3306/ai_agent_test_b",
+    "url_container": "jdbc:mysql://host.docker.internal:3306/ai_agent_test_b"
+  },
+  "test_database": {
+    "_comment": "공개 테스트 DB(O-4): Agent의 테스트와 Runner의 check가 쓰는 DB(TEST_DB_URL). 개발 DB와 계정·권한을 분리한다.",
+    "name": "ai_agent_pubtest_b",
+    "username": "experiment_b_test",
+    "account_host": "localhost",
+    "password_env": "EXPERIMENT_B_TEST_DB_PASSWORD",
+    "url_host": "jdbc:mysql://localhost:3306/ai_agent_pubtest_b",
+    "url_container": "jdbc:mysql://host.docker.internal:3306/ai_agent_pubtest_b"
+  },
+  "eval_database": {
+    "_comment": "비공개 평가 DB(O-4): 외부 평가 때 단계 스냅샷 앱이 쓰는 DB. 평가마다 재생성하며 개발 Agent 컨테이너에는 전달하지 않는다.",
+    "name": "ai_agent_eval_b",
+    "username": "evaluator_b",
+    "account_host": "localhost",
+    "password_env": "EXPERIMENT_B_EVAL_DB_PASSWORD",
+    "url_host": "jdbc:mysql://localhost:3306/ai_agent_eval_b",
+    "url_container": "jdbc:mysql://host.docker.internal:3306/ai_agent_eval_b"
+  }
 }

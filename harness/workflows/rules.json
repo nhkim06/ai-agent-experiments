@@ -1,0 +1,33 @@
+{
+  "_comment": "C의 조건부 Workflow (PROJECT.md 6.4). 요청 단계와 실제 변경 파일로 변경 유형을 분류하고, 유형마다 확인해야 할 문서와 검증을 고른다. 검증은 모든 유형에서 공통 최소 검증(./gradlew check 전체: 컴파일, Checkstyle, 실제 MySQL 테스트 DB를 쓰는 전체 테스트)과 정책 검사를 한다. 유형별 추가 검증 항목(인증 실패, 동시성 등)은 Agent가 작성한 테스트에 포함되어 전체 테스트로 함께 실행된다. 분류되지 않으면 모든 문서를 요구한다.",
+  "common_docs": ["docs/REQUIREMENTS.md", "docs/API.md", "docs/TESTING.md"],
+  "categories": {
+    "AUTH": {
+      "stages": ["S1"],
+      "path_patterns": ["(?i)(auth|security|jwt|token|password)"],
+      "docs": ["docs/ARCHITECTURE.md", "docs/SCHEMA.md"]
+    },
+    "BALANCE_TRANSFER": {
+      "stages": ["S2", "S3", "S4", "S6"],
+      "path_patterns": ["(?i)(point|balance|transfer|cancel|ledger|transaction)"],
+      "docs": ["docs/ARCHITECTURE.md", "docs/SCHEMA.md"]
+    },
+    "DB_SCHEMA": {
+      "stages": [],
+      "path_patterns": ["^src/main/resources/db/migration/"],
+      "docs": ["docs/SCHEMA.md"]
+    },
+    "API_CONTRACT": {
+      "stages": ["S5"],
+      "path_patterns": ["(?i)(controller|dto|request|response|exception|error)"],
+      "docs": ["docs/API.md"]
+    },
+    "REFACTORING": {
+      "stages": ["S7"],
+      "path_patterns": [],
+      "docs": ["docs/ARCHITECTURE.md"]
+    }
+  },
+  "all_docs": ["docs/REQUIREMENTS.md", "docs/API.md", "docs/SCHEMA.md", "docs/ARCHITECTURE.md", "docs/TESTING.md"],
+  "checks": ["build_test_checkstyle", "policy"]
+}
