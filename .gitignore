@@ -1,5 +1,7 @@
 # 실험 원본 로그·작업 공간 기록 (관리자 로컬 보관)
 results/raw/
+# USAGE_LIMIT 재개용 체크포인트 (작업 공간 보관본·DB 덤프, 관리자 전용)
+results/checkpoints/
 
 # Python
 __pycache__/

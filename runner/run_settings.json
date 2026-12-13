@@ -47,6 +47,7 @@
   "pinned": {
     "baseline_commit": "7391f769a7b36362d426dfbf920ec1ca88af9e68",
     "eval_version": "3768cd751e96ce73",
-    "_comment": "본 실험(repeat ≥ 1) 고정값. baseline_commit은 workspace.py가 baseline/·docs/로 만드는 최초 커밋(실험군과 관계없이 같다), eval_version은 python3 runner/evaluate.py --print-version 값이다. 비어 있거나 실제 값과 다르면 본 실험을 시작하지 않는다."
+    "prompts_version": "e467f9dddb23b11c",
+    "_comment": "본 실험(repeat ≥ 1) 고정값. baseline_commit은 workspace.py가 baseline/·docs/로 만드는 최초 커밋(실험군과 관계없이 같다), eval_version은 python3 runner/evaluate.py --print-version 값이다. 비어 있거나 실제 값과 다르면 본 실험을 시작하지 않는다. prompts_version은 확정 단계 프롬프트(STAGE_PROMPTS_DIR = ai-agent-private-prompts/prompts.v1, 01~07) 해시이며 python3 runner/stage_prompts.py로 확인한다."
   }
 }

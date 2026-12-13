@@ -17,6 +17,11 @@ group_summary.csv (본 실험 repeat ≥ 1, 직접 코드 수정이 기록된 �
     false_completion_rate   false_completion=true / false_completion이 true·false인 단계 (null은 분모에서 제외)
     gate_block_rate         (C) 최종 GATE_BLOCKED 단계 / 개발을 마친 단계
     gate_decision_block_rate (C) 차단된 Gate 판정 / 전체 Gate 판정
+    runs_in_progress        이용 한도로 일시 중단된(아직 재개하지 않은) 실행. 완료·실패·중단 어디에도 넣지 않는다
+
+재개(resume-v1): 한 run_id의 runs.jsonl 이벤트가 여러 개(일시 중단 구간 + 재개 구간)일 수 있다. 마지막 이벤트의 상태로
+판정하고, 단계 행(stage_metrics)은 단계가 끝날 때 한 번만 쓰이므로 재개 전후로 중복 집계되지 않는다.
+재개할 때 Runner가 RESUME 개입을 자동 기록한다(minutes는 --intervention-minutes, 없으면 null = 모름. 합계에서 뺀다).
 """
 
 from __future__ import annotations
@@ -35,7 +40,7 @@ from db import log_event  # noqa: E402
 
 TYPES = ("ENV_RECOVERY", "AUTH", "RESUME", "CODE_EDIT", "OTHER")
 COLUMNS = [
-    "run_id", "group", "repeat", "stage", "completion_status", "completion_confirmed", "abort_reason",
+    "run_id", "group", "repeat", "stage", "prompt_file", "prompt_sha256", "prompts_version", "completion_status", "completion_confirmed", "abort_reason",
     "model_requested", "models_used", "effort_requested", "review_model_requested", "review_effort_requested",
     "auth_method", "api_key_source",
     "claude_tokens", "codex_tokens", "total_tokens", "usage_complete",
@@ -51,6 +56,11 @@ COLUMNS = [
     "eval_version",
     "human_interventions", "human_intervention_minutes", "human_intervention_types", "protocol_violation",
     "snapshot_id", "files_changed", "lines_added", "lines_deleted", "failure_reason",
+    # 재개 프로토콜 (resume-v1). 재개 정책 이전 실행(A1 019337b6becc 등)은 비어 있다
+    "protocol_version", "pause_count", "resume_count", "usage_limit_count", "usage_limit_retry_count",
+    "ai_physical_calls", "logical_ai_calls", "paused_at", "resumed_at", "resumed_from_call_id",
+    "active_duration_ms", "paused_duration_ms", "wall_clock_duration_ms", "checkpoint_time_ms",
+    "checkpoint_id", "checkpoint_validation_status", "rollback_status", "total_tokens_reported", "usage_unknown_calls",
 ]
 
 
@@ -84,7 +94,8 @@ def summarize(raw: Path) -> Path:
         own = [i for i in interventions if i["run_id"] == m["run_id"]
                and (i.get("stage") == m["stage"] or (first and i.get("stage") is None))]
         row = {k: m.get(k) for k in COLUMNS}
-        row.update(human_interventions=len(own), human_intervention_minutes=sum(i["minutes"] for i in own),
+        row.update(human_interventions=len(own),
+                   human_intervention_minutes=sum(i["minutes"] for i in own if i.get("minutes") is not None),
                    human_intervention_types=";".join(sorted({i["type"] for i in own})),
                    protocol_violation=any(i["protocol_violation"] for i in own))
         for k, v in row.items():
@@ -105,13 +116,16 @@ def summarize(raw: Path) -> Path:
 
 
 GROUP_COLUMNS = [
-    "group", "runs", "runs_aborted", "abort_rate", "runs_excluded_protocol_violation",
+    "group", "runs", "runs_aborted", "abort_rate", "runs_excluded_protocol_violation", "runs_in_progress",
     "stages_developed", "stages_aborted", "completion_confirmed", "completion_rate",
     "success_judged", "actual_success", "actual_success_rate",
     "stages_planned", "task_success", "task_success_rate",
     "false_completion_judged", "false_completion", "false_completion_undetermined", "false_completion_rate",
     "gate_blocked_stages", "gate_block_rate", "gate_decisions", "gate_decision_blocks", "gate_decision_block_rate",
 ]
+
+
+IN_PROGRESS = ("PAUSED_USAGE_LIMIT", "RESUMING", "RUNNING", "RESUME_REFUSED")
 
 
 def _rate(num: int, den: int) -> float | None:
@@ -137,7 +151,9 @@ def group_rates(rows: list[dict], run_events: list[dict], min_repeat: int = 1) -
         runs = [i for i in run_ids if (final.get(i) or by_run[i][0])["group"] == g
                 and int((final.get(i) or by_run[i][0]).get("repeat") or 0) >= min_repeat]
         excluded = [i for i in runs if any(_truthy(r.get("protocol_violation")) for r in by_run.get(i, []))]
-        runs = [i for i in runs if i not in excluded]
+        # 일시 중단 중(재개 전)인 실행은 끝나지 않았으므로 어느 비율에도 넣지 않는다
+        in_progress = [i for i in runs if i not in excluded and (final.get(i) or {}).get("status") in IN_PROGRESS]
+        runs = [i for i in runs if i not in excluded and i not in in_progress]
         aborted = [i for i in runs if str((final.get(i) or {}).get("status", "")).startswith("ABORTED")
                    or any(r.get("abort_reason") for r in by_run.get(i, []))]
         st = [r for i in runs for r in by_run.get(i, [])]
@@ -155,7 +171,7 @@ def group_rates(rows: list[dict], run_events: list[dict], min_repeat: int = 1) -
         decision_blocks = sum(int(r.get("gate_blocks") or 0) for r in gated)
         out.append({
             "group": g, "runs": len(runs), "runs_aborted": len(aborted), "abort_rate": _rate(len(aborted), len(runs)),
-            "runs_excluded_protocol_violation": len(excluded),
+            "runs_excluded_protocol_violation": len(excluded), "runs_in_progress": len(in_progress),
             "stages_developed": len(dev), "stages_aborted": len(st) - len(dev),
             "completion_confirmed": len(confirmed), "completion_rate": _rate(len(confirmed), len(dev)),
             "success_judged": len(judged), "actual_success": len(success),

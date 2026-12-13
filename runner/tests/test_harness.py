@@ -2,6 +2,7 @@
 중단 사유 분류, 사람 개입 기록. 실행: python3 -m unittest discover -s runner/tests"""
 
 import json
+import os
 import shutil
 import sys
 import tempfile
@@ -199,6 +200,74 @@ class EvaluationParseTest(unittest.TestCase):
             self.assertNotEqual(v2, evaluate.eval_version(tmp))  # 공통 모듈 변경도 평가 버전을 바꾼다
         finally:
             shutil.rmtree(tmp)
+
+
+class EvalPythonIsolationTest(unittest.TestCase):
+    """평가 Python은 격리 모드(-I)로만 실행: 호스트 PYTHONPATH·사용자 site를 무시하고 평가 프로젝트 폴더만 경로에 둔다."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.eval_dir = self.tmp / "private-eval"
+        self.eval_dir.mkdir()
+        # 호스트 PYTHONPATH에만 있는 가짜 패키지 (Windows 사용자 환경의 외부 requests 2.32.2와 같은 상황)
+        self.shadow = self.tmp / "host-site"
+        (self.shadow / "pytest").mkdir(parents=True)
+        (self.shadow / "pytest" / "__init__.py").write_text("__version__ = '0.0.0-shadow'\n", encoding="utf-8")
+        (self.shadow / "shadow_only.py").write_text("X = 1\n", encoding="utf-8")
+        (self.eval_dir / "probe_mod.py").write_text(
+            "import json, sys\n"
+            "try:\n    import shadow_only; shadow = True\nexcept ImportError:\n    shadow = False\n"
+            "print(json.dumps({'isolated': sys.flags.isolated, 'argv': sys.argv[1:], 'shadow': shadow,\n"
+            "                  'name': __name__}))\n", encoding="utf-8")
+        self.env = {**os.environ, "PYTHONPATH": str(self.shadow), "EVAL_PROJECT_DIR": str(self.eval_dir),
+                    "EVAL_PYTHON": sys.executable}
+        ev = evaluate.Evaluator.__new__(evaluate.Evaluator)
+        ev.python, ev.eval_dir, ev.secrets = sys.executable, self.eval_dir, []
+        ev.host_env = {**os.environ, "PYTHONPATH": str(self.shadow)}
+        self.ev = ev
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp)
+
+    def test_argv_always_isolated(self):
+        self.assertEqual(evaluate.python_argv("py", ["-c", "x"]), ["py", "-I", "-c", "x"])
+        argv = evaluate.python_argv("py", ["-m", "pytest", "--stage", "1"])
+        self.assertEqual(argv[:3], ["py", "-I", "-c"])
+        self.assertEqual(argv[4:], ["pytest", "--stage", "1"])
+
+    def test_module_run_ignores_host_pythonpath_and_keeps_eval_dir(self):
+        r = self.ev._py(["-m", "probe_mod", "--stage", "3", "--base-url", "http://x"], 60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        out = json.loads(r.stdout.strip().splitlines()[-1])
+        self.assertEqual(out["isolated"], 1)
+        self.assertFalse(out["shadow"])  # PYTHONPATH의 패키지는 보이지 않는다
+        self.assertEqual(out["argv"], ["--stage", "3", "--base-url", "http://x"])  # 인자는 그대로
+        self.assertEqual(out["name"], "__main__")  # 평가 프로젝트 폴더(cwd)의 모듈은 python -m처럼 실행된다
+        r = self.ev._py(["-c", "import sys; print(sys.flags.isolated)"], 60)
+        self.assertEqual(r.stdout.strip(), "1")
+
+    def test_package_report_and_problems(self):
+        rep = evaluate.package_report(self.eval_dir, self.env)
+        self.assertTrue(rep["isolated"], rep)
+        pt = rep["packages"]["pytest"]
+        self.assertNotEqual(pt["version"], "0.0.0-shadow")
+        self.assertFalse(pt["module_path"] and str(self.shadow) in pt["module_path"])
+        # requirements.txt 고정 버전과 대조
+        (self.eval_dir / "requirements.txt").write_text("# 평가 의존성\npytest==0.0.1\nrequests==2.32.5\n",
+                                                        encoding="utf-8")
+        self.assertEqual(evaluate.required_packages(self.eval_dir), {"pytest": "0.0.1", "requests": "2.32.5"})
+        (self.eval_dir / "conftest.py").write_text("", encoding="utf-8")
+        (self.eval_dir / "tests").mkdir()
+        self.assertTrue(any("pytest 버전" in p for p in evaluate.config_problems(self.env)))
+        good = {"isolated": True, "packages": {"requests": {"version": "2.32.5", "in_env": True, "module_path": "v"}}}
+        self.assertEqual(evaluate.package_problems(good, {"requests": "2.32.5"}), [])
+        self.assertTrue(evaluate.package_problems({**good, "isolated": False}, {"requests": "2.32.5"}))
+        self.assertTrue(any("2.32.2" in p for p in evaluate.package_problems(
+            {"isolated": True, "packages": {"requests": {"version": "2.32.2", "in_env": False}}}, {"requests": "2.32.5"})))
+        self.assertTrue(any("환경 밖" in p for p in evaluate.package_problems(
+            {"isolated": True, "packages": {"requests": {"version": "2.32.5", "in_env": False, "module_path": "u"}}},
+            {"requests": "2.32.5"})))
+        self.assertTrue(evaluate.package_problems({"error": "x"}, {}))
 
 
 class FalseCompletionTest(unittest.TestCase):

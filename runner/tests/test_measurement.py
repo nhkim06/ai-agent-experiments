@@ -18,6 +18,7 @@ import agent_env  # noqa: E402
 import evaluate  # noqa: E402
 import launch  # noqa: E402
 import metrics  # noqa: E402
+import stage_prompts as sp  # noqa: E402
 import stages  # noqa: E402
 
 # 실제 CLI 출력에서 가져온 형태 (logs/metrics.jsonl, usage.jsonl의 프로토타입 실행 기록)
@@ -206,7 +207,7 @@ class StageRunTest(unittest.TestCase):
         self.repo = self.tmp / "repo"
         rels = [f"experiments/{g}/config.json" for g in "ABC"] + [
             "runner/run_settings.json", "runner/access_policy.json", "prompts/review.md", "prompts/fix_review.md",
-            "prompts/fix_gate.md", "prompts/scenarios/S1.md", "prompts/scenarios/S2.md"]
+            "prompts/fix_gate.md"]  # 관리자 저장소의 prompts/scenarios/는 복사하지 않는다(단계 요청은 확정 폴더에서만)
         for rel in rels:
             (self.repo / rel).parent.mkdir(parents=True, exist_ok=True)
             shutil.copy(REPO / rel, self.repo / rel)
@@ -226,6 +227,14 @@ class StageRunTest(unittest.TestCase):
         # 본 실험 고정값을 가짜 baseline으로. 평가 버전은 실제 저장소의 고정값(실제 평가 프로젝트 기준)과 관계없이
         # 미고정에서 시작한다(가짜 평가 프로젝트의 버전은 다르다. 고정 검사는 아래 테스트가 직접 한다)
         self.pin(baseline_commit=self.baseline, eval_version=None)
+        # 확정 단계 프롬프트 폴더 (관리자 저장소 밖, 7개 파일)
+        self.prompt_dir = self.tmp / "private-prompts" / "prompts.v1"
+        self.prompt_dir.mkdir(parents=True)
+        for i, name in enumerate(("auth", "point", "transfer", "concurrency", "history", "cancellation",
+                                  "refactoring"), 1):
+            (self.prompt_dir / f"0{i}-{name}.md").write_bytes(
+                f"# S0{i}. 확정 프롬프트 {name}\n\nPROMPT-S{i}-MARKER 단계 {i} 요구사항\n".encode("utf-8"))
+        self.pin(prompts_version=sp.prompts_version(self.prompt_dir))
         self.eval_dir = self.tmp / "private-eval"
         (self.eval_dir / "tests").mkdir(parents=True)
         (self.eval_dir / "conftest.py").write_text("# conftest\n", encoding="utf-8")
@@ -237,7 +246,7 @@ class StageRunTest(unittest.TestCase):
         self.env = {"CLAUDE_CODE_OAUTH_TOKEN": self.SECRET, "CODEX_API_KEY": self.CODEX_SECRET,
                     "RUNNER_DB_ADMIN_PASSWORD": self.ADMIN, "PATH": os.environ.get("PATH", ""),
                     "EVAL_PROJECT_DIR": str(self.eval_dir), "EVAL_PYTHON": sys.executable,
-                    "REFERENCE_PROJECT_DIR": str(self.ref_dir)}
+                    "REFERENCE_PROJECT_DIR": str(self.ref_dir), "STAGE_PROMPTS_DIR": str(self.prompt_dir)}
         for grp in "ABC":
             for kind in ("", "_TEST", "_EVAL"):
                 self.env[f"EXPERIMENT_{grp}{kind}_DB_PASSWORD"] = f"pw{grp}{kind.lower()}-0123456789abcdef"
@@ -268,6 +277,7 @@ class StageRunTest(unittest.TestCase):
 
     def agent(self, cmd, env, timeout, name):
         self.calls.append(("agent", cmd, env))
+        self.timeouts = getattr(self, "timeouts", []) + [timeout]
         self.prompts.append(cmd[cmd.index("-p") + 1])
         n = sum(1 for c in self.calls if c[0] == "agent")
         stage = name.split("-")[-2].upper()
@@ -319,14 +329,42 @@ class StageRunTest(unittest.TestCase):
                 "start_failure_cause": cause, "detail": None if status == "OK" else "fake",
                 **evaluate.summarize(required, results)}
 
+    # 가짜 실험군 DB (개발·공개 테스트): 체크포인트 덤프·복원 확인용. 다른 실험군 DB는 건드리면 안 된다
+    fake_dbs: dict
+
+    def db_snapshot(self, group):
+        self.snapshots_taken = getattr(self, "snapshots_taken", 0) + 1
+        return {role: self.fake_dbs.setdefault((group, role), f"-- {group} {role} empty\n") for role in ("dev", "test")}
+
+    def db_restore(self, group, role, sql):
+        self.restored = getattr(self, "restored", []) + [(group, role)]
+        self.fake_dbs[(group, role)] = sql
+        return {"ok": True}
+
     def run_group(self, group="A", stage_list=("S1", "S2"), env=None, skip_eval=False, repeat=0):
         self.group, self.cur_env = group, env or self.env
+        if not hasattr(self, "fake_dbs"):
+            self.fake_dbs = {}
         return stages.run_stages(group, repeat, list(stage_list), env=self.cur_env, repo_root=self.repo,
                                  setup=self.setup_fn, runs_log=self.results / "runs.jsonl",
                                  agent_launcher=self.agent, review_launcher=self.review, check_launcher=self.check,
                                  results_dir=self.results, db_reset=self.db_reset,
                                  evaluator_factory=None if skip_eval else (lambda: self.evaluate),
-                                 skip_evaluation=skip_eval, preflight=lambda prof: [])
+                                 skip_evaluation=skip_eval, preflight=lambda prof: [],
+                                 db_snapshot=self.db_snapshot, db_restore=self.db_restore,
+                                 container_check=lambda run_id: [])
+
+    def resume(self, run_id="abc123", env=None, leftovers=(), minutes=None):
+        self.cur_env = env or self.env
+        profile = dict(launch.load_profile("basic"))
+        profile["agent_uid"] = os.getuid() if hasattr(os, "getuid") else None
+        return stages.resume_stages(run_id, env=self.cur_env, repo_root=self.repo, runs_log=self.results / "runs.jsonl",
+                                    results_dir=self.results, agent_launcher=self.agent, review_launcher=self.review,
+                                    check_launcher=self.check, db_reset=self.db_reset,
+                                    evaluator_factory=lambda: self.evaluate, preflight=lambda prof: [],
+                                    db_snapshot=self.db_snapshot, db_restore=self.db_restore,
+                                    container_check=lambda rid: list(leftovers), intervention_minutes=minutes,
+                                    profile=profile)
 
     def read(self, name):
         p = self.results / name
@@ -390,7 +428,21 @@ class StageRunTest(unittest.TestCase):
         self.assertEqual(cmd[cmd.index("--effort") + 1], self.settings["claude"]["effort"])
         self.assertEqual(cmd[cmd.index("--permission-mode") + 1], "bypassPermissions")
         self.assertNotIn("--fallback-model", cmd)
-        self.assertTrue(self.prompts[0].startswith("[S1] "))
+        # 단계 요청 = 확정 폴더의 현재 단계 파일 그대로. 다른 단계 내용은 보내지 않는다
+        s1 = (self.prompt_dir / "01-auth.md").read_text(encoding="utf-8")
+        self.assertEqual(self.prompts[0], s1)
+        self.assertNotIn("PROMPT-S2-MARKER", self.prompts[0])
+        self.assertIn("PROMPT-S2-MARKER", self.prompts[1])
+        self.assertNotIn("PROMPT-S3-MARKER", " ".join(self.prompts))
+        self.assertEqual([(x["prompt_file"], x["prompt_sha256"]) for x in m],
+                         [(f.name, sp.file_sha256(f)) for f in sorted(self.prompt_dir.glob("0[12]-*.md"))])
+        self.assertEqual({x["prompts_version"] for x in m}, {sp.prompts_version(self.prompt_dir)})
+        run = self.read("runs.jsonl")[-1]
+        self.assertEqual((run["prompts_version"], run["prompts_dir"], sorted(run["prompt_files"])),
+                         (sp.prompts_version(self.prompt_dir), "prompts.v1", ["S1", "S2"]))
+        for kind, cmd, env in self.calls:  # 폴더 경로·다른 단계 파일은 어떤 컨테이너에도 가지 않는다
+            self.assertNotIn(str(self.prompt_dir), " ".join(cmd))
+            self.assertNotIn("STAGE_PROMPTS_DIR", " ".join(cmd))
 
     def test_skip_evaluation(self):
         env = {k: v for k, v in self.env.items() if not k.startswith("EVAL_")}
@@ -547,10 +599,12 @@ class StageRunTest(unittest.TestCase):
         self.assertEqual(self.kinds(), ["agent"])  # 개발 실패가 아니므로 check·평가를 하지 않는다
         self.assertEqual(self.eval_calls, [])
 
-    def test_usage_limit_in_review_aborts(self):
-        self.review_plan = [("error", "You've hit your usage limit. Try again later.")]
+    def test_non_explicit_rate_limit_still_aborts(self):
+        # 제공자가 이용 한도를 명시하지 않은 429(일시적 속도 제한)는 기존 정책대로 실행 중단(재개 대상 아님)
+        self.review_plan = [("error", "Rate limit reached for requests (429). Please retry.")]
         self.assertEqual(self.run_group("B"), stages.EXIT_ABORTED)
         self.assertEqual(self.read("runs.jsonl")[-1]["status"], "ABORTED_USAGE_LIMIT")
+        self.assertEqual(self.read("stage_metrics.jsonl")[-1]["abort_reason"], "USAGE_LIMIT")
 
     def test_model_substitution_aborts(self):
         self.agent_plan = [{"model": "claude-haiku-5-5"}]
@@ -672,6 +726,46 @@ class StageRunTest(unittest.TestCase):
         self.assertEqual(self.run_group(repeat=1), 0)
         (self.eval_dir / "tests" / "test_02.py").write_text("# changed\n", encoding="utf-8")  # 평가 코드 변경
         self.assertEqual(self.run_group(repeat=1), 5)
+
+    def test_stage_prompts_only_from_confirmed_dir_and_pinned(self):
+        no_dir = {k: v for k, v in self.env.items() if k != "STAGE_PROMPTS_DIR"}
+        self.assertEqual(self.run_group(env=no_dir), 5)  # 관리자 저장소 prompts/scenarios/로 대체하지 않는다
+        self.assertIn("STAGE_PROMPTS_DIR", " ".join(self.read("runs.jsonl")[-1]["error"]))
+        inside = self.repo / "prompts.v1"
+        shutil.copytree(self.prompt_dir, inside)
+        self.assertEqual(self.run_group(env={**self.env, "STAGE_PROMPTS_DIR": str(inside)}), 5)  # 저장소 안 금지
+        (self.prompt_dir / "07-refactoring.md").rename(self.tmp / "moved.md")
+        self.assertEqual(self.run_group(), 5)  # 파일 누락
+        (self.tmp / "moved.md").rename(self.prompt_dir / "07-refactoring.md")
+        self.pin(prompts_version="0" * 16)
+        self.assertEqual(self.run_group(), 5)  # 고정값과 다름
+        self.assertIn("프롬프트 버전", " ".join(self.read("runs.jsonl")[-1]["error"]))
+        self.pin(prompts_version=None)
+        self.assertEqual(self.run_group(repeat=1), 5)  # 본 실험은 고정 필수
+        self.assertIn("pinned.prompts_version", " ".join(self.read("runs.jsonl")[-1]["error"]))
+        self.assertEqual(self.calls, [])
+
+    def test_prompt_change_during_run_aborts(self):
+        def edit(ws):
+            (ws / "src" / "main" / "java" / "S1.java").write_text("class S1 {}\n", encoding="utf-8")
+            with (self.prompt_dir / "03-transfer.md").open("ab") as f:  # 실행 중 확정 프롬프트 변경
+                f.write(b"changed\n")
+        self.agent_plan = [{"edit": edit}]
+        self.assertEqual(self.run_group(), stages.EXIT_ABORTED)
+        run = self.read("runs.jsonl")[-1]
+        self.assertEqual((run["status"], run["stages_done"]), ("ABORTED_PROMPT_VERSION_MISMATCH", ["S1"]))
+        m = self.read("stage_metrics.jsonl")
+        self.assertEqual([(x["stage"], x["abort_reason"]) for x in m], [("S1", None), ("S2", "PROMPT_VERSION_MISMATCH")])
+        self.assertEqual(self.kinds().count("agent"), 1)  # S2 Agent는 실행하지 않는다
+
+    def test_review_and_fix_prompts_embed_current_stage_prompt(self):
+        self.review_plan = [changes(), APPROVED]
+        self.run_group("B", ("S1",))
+        s1 = (self.prompt_dir / "01-auth.md").read_text(encoding="utf-8").strip()
+        reviews = [" ".join(c[1]) for c in self.calls if c[0] == "review"]
+        self.assertTrue(reviews and all(s1 in r for r in reviews))
+        self.assertIn(s1, self.prompts[1])  # 수정 요청(fix_review.md)에도 같은 단계 프롬프트
+        self.assertNotIn("PROMPT-S2-MARKER", " ".join(reviews + self.prompts))
 
     def test_parse_stages(self):
         self.assertEqual(stages.parse_stages("S1"), ["S1"])

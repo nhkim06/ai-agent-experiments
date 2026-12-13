@@ -17,6 +17,11 @@ Claude 호출(최초 작성·수정)은 매번 새 세션이다. 단계 흐름(P
 - 정책 검사: 기록만(C는 Gate에서 차단에 사용)
 - 외부 평가: runner/evaluate.py (평가 결과는 어떤 Agent에게도 주지 않는다)
 - 중단(O-13): 인증 실패, 이용 한도, 인프라 장애, 모델 사용 불가·불일치, 격리 위반 → 기록 후 실행 중단(종료 코드 6)
+- 일시 중단(재개 프로토콜 resume-v1, runner/checkpoint.py): 제공자가 이용 한도를 명시적으로 알리면 실행을 버리지 않고
+  PAUSED_USAGE_LIMIT로 멈춘다(종료 코드 7). Claude·Codex 호출 직전마다 체크포인트(작업 공간 전체 + 그 실험군 개발·
+  테스트 DB 덤프 + 이 단계에서 끝난 작업 기록)를 만들고, run_experiment.py --resume <RUN_ID>로 호출 직전 상태를
+  복원해 중단된 논리적 호출부터 다시 실행한다. 끝난 호출·Review·검증·Gate 판정은 기록(journal)으로 재생하고 다시
+  실행하지 않는다. 재시도는 같은 논리적 호출의 남은 시간 예산만 쓰고 수정 횟수를 늘리지 않는다
 """
 
 from __future__ import annotations
@@ -26,6 +31,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 import time
@@ -38,11 +44,13 @@ if str(RUNNER_DIR.parent) not in sys.path:
     sys.path.insert(0, str(RUNNER_DIR.parent))  # harness/
 
 import launch  # noqa: E402
+import checkpoint as ckp  # noqa: E402
 import evaluate  # noqa: E402
+import stage_prompts as sp  # noqa: E402
 from agent_env import DEV_AUTH, build_agent_env, env_file, scrubbed_host_env  # noqa: E402
 from db import DbCheckError, log_event, reset_role_database, run_admin_sql  # noqa: E402
-from metrics import (ClaudeStream, classify_claude, classify_codex, codex_events, codex_final_message,  # noqa: E402
-                     mask, normalize_codex, parse_junit, regressions)
+from metrics import (ClaudeStream, classify_claude, classify_codex, codex_errors, codex_events,  # noqa: E402
+                     codex_final_message, mask, normalize_codex, parse_junit, regressions)
 from workspace import find_leaks, find_reference_matches, reference_dir_from, reference_index  # noqa: E402
 from harness.review import review as rv  # noqa: E402
 from harness.hooks import policy as pol  # noqa: E402
@@ -53,12 +61,69 @@ SECRET_ENV_NAMES = ("DB_PASSWORD", "TEST_DB_PASSWORD", "JWT_SECRET") + DEV_AUTH
 HOST_SECRET_NAMES = ("RUNNER_DB_ADMIN_PASSWORD", "OPENAI_API_KEY", "CODEX_API_KEY") + DEV_AUTH
 CLAUDE_EFFORTS = ("low", "medium", "high", "xhigh", "max")  # claude --help (2.1.340)
 EXIT_ABORTED = 6
+EXIT_PAUSED = ckp.EXIT_PAUSED
+AGENT_DB_ROLES = ("dev", "test")  # 개발 Agent가 접속하는 DB = 체크포인트에 덤프·복원하는 DB (평가 DB는 평가마다 재생성)
+# 재개 시 Runner 코드·설정이 일시 중단 때와 같은지 확인하는 파일 (실행 동작을 바꿀 수 있는 것)
+CODE_HASH_GLOBS = ("runner/*.py", "runner/run_settings.json", "runner/access_policy.json", "harness/**/*.py",
+                   "harness/**/*.json", "prompts/*.md", "sandbox/launch.py", "sandbox/profiles/*.json",
+                   "experiments/*/config.json")
 
 
 class Abort(Exception):
     def __init__(self, reason: str, detail: str):
         super().__init__(f"{reason}: {detail}")
         self.reason, self.detail = reason, detail
+
+
+class Pause(Exception):
+    """제공자가 이용 한도를 명시적으로 알렸다 → 일시 중단(재개 가능). Abort와 달리 단계 결과를 기록하지 않는다."""
+
+    def __init__(self, detail: str, attempt: dict):
+        super().__init__(f"USAGE_LIMIT: {detail}")
+        self.reason, self.detail, self.attempt = "USAGE_LIMIT", detail, attempt
+        self.stage_progress: dict = {}
+
+
+def code_sha256(repo_root: Path) -> str:
+    import hashlib
+    h = hashlib.sha256()
+    files = sorted({p for g in CODE_HASH_GLOBS for p in repo_root.glob(g) if p.is_file()})
+    for p in files:
+        h.update(p.relative_to(repo_root).as_posix().encode() + b"\0" + p.read_bytes().replace(b"\r\n", b"\n") + b"\0")
+    return h.hexdigest()
+
+
+def _ser_prev(prev: dict) -> dict:
+    return {k: (sorted(v) if isinstance(v, set) else v) for k, v in prev.items()}
+
+
+def _deser_prev(d: dict) -> dict:
+    return {k: (set(v) if k in ("passed", "passed_before") else v) for k, v in d.items()}
+
+
+def default_db_snapshot(env: dict, repo_root: Path):
+    from db import dump_role_database
+
+    def snap(group: str) -> dict[str, str]:
+        return {role: dump_role_database(group, role, env=env, repo_root=repo_root) for role in AGENT_DB_ROLES}
+    return snap
+
+
+def default_db_restore(env: dict, repo_root: Path, run_id: str):
+    from db import restore_role_database
+
+    def restore(group: str, role: str, sql: str) -> dict:
+        return restore_role_database(group, role, sql, env=env, repo_root=repo_root, run_id=run_id)
+    return restore
+
+
+def default_container_check(run_id: str) -> list[str]:
+    """이 실행이 띄운 컨테이너가 남아 있는지 (이름에 run_id가 들어간다). Docker를 조회할 수 없으면 확인 실패로 본다."""
+    p = subprocess.run(["docker", "ps", "-a", "--filter", f"name={run_id}", "--format", "{{.Names}} {{.Status}}"],
+                       capture_output=True, text=True, env=scrubbed_host_env())
+    if p.returncode != 0:
+        return [f"Docker 조회 실패: {p.stderr.strip()[:200]}"]
+    return [line for line in p.stdout.splitlines() if line.strip()]
 
 
 def load_settings(repo_root: Path) -> dict:
@@ -80,10 +145,9 @@ def parse_stages(spec: str) -> list[str]:
 
 def validate(group: str, stages: list[str], cfg: dict, settings: dict, env: dict, repo_root: Path,
              skip_evaluation: bool = False, repeat: int = 0) -> list[str]:
-    problems = []
-    for st in stages:
-        if not (repo_root / "prompts" / "scenarios" / f"{st}.md").is_file():
-            problems.append(f"요청 파일이 없다: prompts/scenarios/{st}.md")
+    # 단계 개발 요청: 확정 프롬프트 폴더(STAGE_PROMPTS_DIR)만 쓴다. 관리자 저장소 prompts/scenarios/와 섞지 않는다
+    problems = sp.problems(env, settings, stages, repeat, repo_root,
+                           [evaluate.eval_dir_from(env), reference_dir_from(env)])
     c = settings["claude"]
     if not c.get("model"):
         problems.append("runner/run_settings.json의 claude.model이 비어 있다(인증 방식마다 기본 모델이 달라 고정해야 한다).")
@@ -300,7 +364,7 @@ def write_evaluation(rec: dict, secrets: list[str], raw: Path) -> None:
 
 class StageRunner:
     def __init__(self, *, group, repeat, cfg, settings, env, repo_root, ctx, results_dir, launchers, db_reset,
-                 evaluator, files):
+                 evaluator, files, checkpoints=None, db_snapshot=None, rstate=None, versions=None):
         self.group, self.repeat, self.cfg, self.settings, self.env = group, repeat, cfg, settings, env
         self.repo_root, self.ctx, self.raw = repo_root, ctx, results_dir
         self.run_id, self.ws, self.profile = ctx["run_id"], ctx["ws"], ctx["profile"]
@@ -313,6 +377,15 @@ class StageRunner:
         self.store = SnapshotStore(self.ws, self.root, self.run_id, ctx["baseline_commit"])
         self.blocking = settings["review"]["blocking_severities"]
         self.max_fixes = settings["limits"]["max_fixes_per_stage"]
+        self.prompts_dir = sp.prompts_dir_from(env)
+        self.prompts_version = sp.prompts_version(self.prompts_dir)  # 실행 시작 시점 값. 단계마다 다시 확인한다
+        # 재개 (checkpoint.py): 호출 직전 체크포인트, 실행 상태, 이 단계에서 끝난 작업 기록(journal)과 재생할 기록
+        self.checkpoints, self.db_snapshot = checkpoints, db_snapshot
+        self.rstate = rstate if rstate is not None else {"attempts": {}, "pauses": [], "resumes": []}
+        self.versions = versions or {}
+        self.journal: list[dict] = []
+        self.replay: list[dict] = []
+        self.stage_ctx: dict = {}
 
     def log(self, name: str, record: dict) -> None:
         log_event({"run_id": self.run_id, "group": self.group, "repeat": self.repeat, **record}, self.secrets,
@@ -322,84 +395,219 @@ class StageRunner:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(mask(text, self.secrets), encoding="utf-8")
 
+    # ---- 끝난 작업 기록(journal)과 재생
+
+    def _op(self, kind: str, key: str, fn):
+        """부수 효과가 있거나 외부 상태를 읽는 작업. 재개 중이면 기록된 결과를 돌려주고 다시 실행하지 않는다."""
+        if self.replay:
+            e = self.replay.pop(0)
+            if (e["kind"], e["key"]) != (kind, key):
+                raise Abort("RESUME_MISMATCH", f"재생 순서가 기록과 다르다: 기록 {e['kind']}:{e['key']}, 실행 {kind}:{key}")
+            self.journal.append(e)
+            return e["result"]
+        # 기록은 체크포인트에 들어가므로 비밀값을 지운 사본으로 남기고, 처음 실행과 재생이 같은 값을 쓰도록 그 사본을 돌려준다
+        result = json.loads(mask(json.dumps(fn(), ensure_ascii=False), self.secrets))
+        self.journal.append({"kind": kind, "key": key, "result": result})
+        return result
+
+    # ---- 체크포인트 (Claude·Codex 호출 직전)
+
+    def _checkpoint(self, next_call: dict) -> str | None:
+        if self.checkpoints is None:
+            return None
+        sc = self.stage_ctx
+        reviews = [e["result"] for e in self.journal if e["kind"] == "review"]
+        meta = {
+            "run_id": self.run_id, "group": self.group, "repeat": self.repeat, "stage": sc["stage"],
+            "stages": self.rstate.get("stages"), "stages_done": list(self.rstate.get("stages_done", [])),
+            "stage_start_tree": sc["start_tree"], "prev": _ser_prev(sc["prev"]),
+            "journal": list(self.journal),
+            "completed_operations": [f"{e['kind']}:{e['key']}" for e in self.journal],
+            "next_call": next_call,
+            "fixes_used": sc["progress"].get("fixes", 0), "max_fixes": self.max_fixes,
+            "reviews": [{"call_id": r["call_id"], "snapshot_id": r["snapshot_id"], "status": r["status"],
+                         "findings": len(r["findings"]), "blocking": len(rv.blocking_findings(r, self.blocking)),
+                         "fix_requested": bool(r.get("fix_requested"))} for r in reviews],
+            "harness": [{k: e["result"].get(k) for k in ("snapshot_id", "exit_code", "tests_failed")}
+                        for e in self.journal if e["kind"] == "check"],
+            "gate": [{k: e["result"].get(k) for k in ("phase", "snapshot_id", "approved", "reasons")}
+                     for e in self.journal if e["kind"] == "gate"],
+            "versions": self.versions,
+            "models": {"claude": self.settings["claude"]["model"], "claude_effort": self.settings["claude"].get("effort"),
+                       "codex": self.settings["codex"]["model"],
+                       "codex_effort": self.settings["codex"].get("reasoning_effort")},
+            "workspace": str(self.ws), "workspace_root": str(self.root),
+            "log_dir": _rel(sc["sdir"], self.repo_root), "prompt_file": sc.get("prompt_file"),
+            "env_names": sorted(self.ctx.get("agent_env") or {}),
+        }
+        t0 = time.monotonic()
+        try:
+            dumps = self.db_snapshot(self.group) if self.db_snapshot else {}
+            body = self.checkpoints.save(meta, self.ws, dumps)
+        except (ckp.CheckpointError, DbCheckError, OSError, subprocess.CalledProcessError) as e:
+            raise Abort("INFRA_FAILURE", f"체크포인트를 만들지 못해 AI 호출을 하지 않았다: {e}")
+        finally:
+            sc["checkpoint_ms"] = sc.get("checkpoint_ms", 0) + round((time.monotonic() - t0) * 1000)
+        self.rstate.update(status="RUNNING", latest_checkpoint=body["checkpoint_id"], current_stage=sc["stage"])
+        self.checkpoints.save_state(self.rstate)
+        return body["checkpoint_id"]
+
+    def _begin_attempt(self, stage: str, agent: str, task_type: str, n: int, prompt: str, timeout_s: int) -> dict:
+        """같은 논리적 호출의 이전 시도(이용 한도로 중단) 시간을 뺀 남은 예산과 물리적 호출 번호."""
+        logical = f"{self.run_id}-{stage}-{agent}-{n}"
+        prior = self.rstate["attempts"].get(logical, [])
+        used_ms = sum(a["duration_ms"] for a in prior)
+        k = len(prior) + 1
+        a = {"logical_call_id": logical, "physical_attempt_id": f"{logical}-a{k}", "attempt": k, "agent": agent,
+             "task_type": task_type, "n": n, "timeout_s": timeout_s, "used_ms": used_ms,
+             "time_budget_s": max(0.0, round(timeout_s - used_ms / 1000, 3)),
+             "resumed_from_call_id": prior[-1]["physical_attempt_id"] if prior else None,
+             "prompt_sha256": ckp.sha256_bytes(prompt.encode("utf-8")), "protocol_version": ckp.PROTOCOL_VERSION}
+        if prior and prior[-1].get("prompt_sha256") not in (None, a["prompt_sha256"]):
+            raise Abort("RESUME_MISMATCH", f"{logical} 재시도 요청이 중단된 호출과 다르다")
+        a["checkpoint_id"] = self._checkpoint({k2: a[k2] for k2 in (
+            "logical_call_id", "physical_attempt_id", "attempt", "agent", "task_type", "n", "timeout_s", "used_ms",
+            "time_budget_s", "prompt_sha256")})
+        return a
+
+    def _record_failed(self, call: dict, attempt: dict, paused: bool) -> None:
+        """이용 한도로 멈춘 시도와 중단된 호출도 보고된 토큰·비용을 단계 합계에 넣는다(알 수 없으면 None)."""
+        self.stage_ctx.setdefault("failed_calls", []).append(
+            {k: call.get(k) for k in ("physical_attempt_id", "logical_call_id", "agent", "task_type", "status",
+                                       "duration_ms", "total_tokens", "cost_usd", "usage_status", "abort_reason")})
+        if paused:
+            self.rstate["attempts"].setdefault(attempt["logical_call_id"], []).append(
+                {k: call.get(k) for k in ("physical_attempt_id", "duration_ms", "status", "started_at",
+                                          "usage_reset_text", "usage_reset_at", "total_tokens")}
+                | {"prompt_sha256": attempt["prompt_sha256"]})
+
+    @staticmethod
+    def _attempt_fields(a: dict) -> dict:
+        return {k: a[k] for k in ("logical_call_id", "physical_attempt_id", "attempt", "time_budget_s",
+                                  "resumed_from_call_id", "checkpoint_id", "protocol_version")}
+
     # ---- Agent 호출
 
     def claude(self, stage: str, prompt: str, task_type: str, n: int, sdir: Path) -> dict:
-        name = f"agent-{self.run_id}-{stage.lower()}-{n}"
+        logical = f"{self.run_id}-{stage}-claude-{n}"
+        return self._op("claude", logical, lambda: self._claude_attempt(stage, prompt, task_type, n, sdir))
+
+    def _claude_attempt(self, stage: str, prompt: str, task_type: str, n: int, sdir: Path) -> dict:
+        a = self._begin_attempt(stage, "claude", task_type, n, prompt, self.settings["claude"]["call_timeout_s"])
+        suffix = "" if a["attempt"] == 1 else f".r{a['attempt']}"  # 재시도는 원본 로그를 덮어쓰지 않는다
+        name = f"agent-{self.run_id}-{stage.lower()}-{n}" + ("" if a["attempt"] == 1 else f"r{a['attempt']}")
+        if a["time_budget_s"] <= 0:  # 이전 시도가 예산을 다 썼다 → 기존 시간 초과 정책
+            call = {"stage": stage, "call_id": a["logical_call_id"], "role": "dev", "agent": "claude",
+                    "task_type": task_type, "status": "TIMEOUT", "timed_out": True, "duration_ms": 0,
+                    "budget_exhausted": True, **self._attempt_fields(a)}
+            self.log("agent_calls.jsonl", call)
+            return {**call, **{k: v for k, v in ClaudeStream().summary().items() if k not in call}}
         cmd = launch.build_command(self.profile, self.ws, claude_command(prompt, self.settings),
                                    repo_root=self.repo_root, name=name, env_file=self.files["dev"])
         started = datetime.now(timezone.utc)
-        print(f"[{stage}] Claude {task_type} #{n} (최대 {self.settings['claude']['call_timeout_s']}초)", file=sys.stderr)
-        rc, lines, stderr, timed_out, wall = self.agent_launcher(cmd, self.host_env,
-                                                                 self.settings["claude"]["call_timeout_s"], name)
+        retry = "" if a["attempt"] == 1 else f" 재시도 {a['attempt']}"
+        print(f"[{stage}] Claude {task_type} #{n}{retry} (최대 {a['time_budget_s']:.0f}초)", file=sys.stderr)
+        rc, lines, stderr, timed_out, wall = self.agent_launcher(cmd, self.host_env, a["time_budget_s"], name)
         stream = ClaudeStream()
-        raw_path = sdir / f"claude-{n}.stream.jsonl"
+        raw_path = sdir / f"claude-{n}{suffix}.stream.jsonl"
         raw_path.parent.mkdir(parents=True, exist_ok=True)
         with raw_path.open("w", encoding="utf-8") as f:
             for t, line in lines:
                 stream.feed(line, t)
                 f.write(mask(line.rstrip("\n"), self.secrets) + "\n")
-        self.write(sdir / f"claude-{n}.stderr.log", stderr)
+        self.write(sdir / f"claude-{n}{suffix}.stderr.log", stderr)
         s = stream.summary()
         want = self.settings["claude"]["model"]
         abort = classify_claude(rc, s, stderr, timed_out)
         if not abort and s["models_used"] and not any(m == want or m.startswith(want) for m in s["models_used"]):
             abort = "MODEL_MISMATCH"  # O-9: 요청 모델이 아닌 모델로 실행됨(자동 대체 금지)
-        status = (f"ABORTED_{abort}" if abort else "TIMEOUT" if timed_out
+        # 제공자가 이용 한도를 명시적으로 알린 경우만 일시 중단(재개 가능). 그 밖의 USAGE_LIMIT 분류는 기존대로 중단
+        pause = abort == "USAGE_LIMIT" and self.checkpoints is not None and ckp.explicit_usage_limit_claude(s)
+        status = ("PAUSED_USAGE_LIMIT" if pause else f"ABORTED_{abort}" if abort else "TIMEOUT" if timed_out
                   else "AGENT_ERROR" if (rc != 0 or s["agent_error"]) else "AGENT_DONE")
-        call = {"stage": stage, "call_id": f"{self.run_id}-{stage}-claude-{n}", "role": "dev", "agent": "claude",
+        call = {"stage": stage, "call_id": a["logical_call_id"], "role": "dev", "agent": "claude",
                 "task_type": task_type, "model_requested": want,
                 "effort_requested": self.settings["claude"].get("effort") or "cli_default",
                 "auth_method": self.ctx["auth_method"], "started_at": started.isoformat(),
                 "duration_ms": round(wall * 1000), "exit_code": rc, "timed_out": timed_out, "status": status,
-                "abort_reason": abort, "raw_log_path": _rel(raw_path, self.repo_root), **s}
+                "abort_reason": abort, "raw_log_path": _rel(raw_path, self.repo_root), **self._attempt_fields(a), **s}
+        if abort == "USAGE_LIMIT":
+            reset_text = mask(s.get("result_text", "")[:300], self.secrets)
+            call.update(usage_reset_text=reset_text, usage_reset_at=ckp.parse_reset(reset_text, datetime.now(timezone.utc)))
         self.log("agent_calls.jsonl", call)
         if abort:
-            raise Abort(abort, f"{stage} Claude {task_type}: {s.get('api_error_type') or ''} "
-                               f"{mask(s.get('result_text', '')[:300], self.secrets)}".strip())
+            self._record_failed(call, a, pause)
+            detail = (f"{stage} Claude {task_type}: {s.get('api_error_type') or ''} "
+                      f"{mask(s.get('result_text', '')[:300], self.secrets)}").strip()
+            raise Pause(detail, call) if pause else Abort(abort, detail)
         return call
 
     def review(self, stage: str, request: str, tree: str, start_tree: str, n: int, sdir: Path) -> dict:
-        copy = self.root / f".review-{self.run_id}-{stage.lower()}-{n}"
-        name = f"review-{self.run_id}-{stage.lower()}-{n}"
+        logical = f"{self.run_id}-{stage}-codex-{n}"
+        return self._op("review", logical, lambda: self._review_attempt(stage, request, tree, start_tree, n, sdir))
+
+    def _review_attempt(self, stage: str, request: str, tree: str, start_tree: str, n: int, sdir: Path) -> dict:
         codex = self.settings["codex"]
+        prompt = rv.review_prompt(self.repo_root, stage, request)
+        a = self._begin_attempt(stage, "codex", "INITIAL_REVIEW" if n == 1 else "RE_REVIEW", n,
+                                prompt + "\0" + tree, codex["timeout_s"])
+        suffix = "" if a["attempt"] == 1 else f".r{a['attempt']}"
+        copy = self.root / f".review-{self.run_id}-{stage.lower()}-{n}"
+        name = f"review-{self.run_id}-{stage.lower()}-{n}" + ("" if a["attempt"] == 1 else f"r{a['attempt']}")
+        call_id = a["logical_call_id"]
+        if a["time_budget_s"] <= 0:
+            result = rv.parse_review(None)
+            result["parse_error"] = "Review 시간 초과"
+            self.log("agent_calls.jsonl", {"stage": stage, "call_id": call_id, "role": "review", "agent": "codex",
+                                           "task_type": a["task_type"], "status": "TIMEOUT", "timed_out": True,
+                                           "duration_ms": 0, "budget_exhausted": True, **self._attempt_fields(a)})
+            return {**result, "call_id": call_id, "snapshot_id": tree, "duration_s": 0.0,
+                    "usage": normalize_codex([])}
         try:
             self.store.materialize(tree, copy)
             rv.prepare_review_dir(copy, self.store.diff(start_tree, tree))
-            cmd = launch.build_command(self.review_profile, copy,
-                                       rv.codex_command(codex, rv.review_prompt(self.repo_root, stage, request)),
+            cmd = launch.build_command(self.review_profile, copy, rv.codex_command(codex, prompt),
                                        repo_root=self.repo_root, name=name, env_file=self.files["review"])
             started = datetime.now(timezone.utc)
-            print(f"[{stage}] Codex Review #{n} (최대 {codex['timeout_s']}초)", file=sys.stderr)
-            rc, lines, stderr, timed_out, wall = self.review_launcher(cmd, self.host_env, codex["timeout_s"], name)
+            retry = "" if a["attempt"] == 1 else f" 재시도 {a['attempt']}"
+            print(f"[{stage}] Codex Review #{n}{retry} (최대 {a['time_budget_s']:.0f}초)", file=sys.stderr)
+            rc, lines, stderr, timed_out, wall = self.review_launcher(cmd, self.host_env, a["time_budget_s"], name)
         finally:
             _remove(copy)
-        raw_path = sdir / f"codex-{n}.jsonl"
+        raw_path = sdir / f"codex-{n}{suffix}.jsonl"
         self.write(raw_path, "".join(l for _, l in lines))
-        self.write(sdir / f"codex-{n}.stderr.log", stderr)
+        self.write(sdir / f"codex-{n}{suffix}.stderr.log", stderr)
         events, bad = codex_events([l for _, l in lines])
         abort = classify_codex(rc, events, stderr, timed_out)
+        pause = abort == "USAGE_LIMIT" and self.checkpoints is not None and \
+            ckp.explicit_usage_limit_codex(codex_errors(events))
         result = rv.parse_review(None if timed_out else codex_final_message(events))
         if timed_out:
             result["parse_error"] = "Review 시간 초과"
         usage = normalize_codex(events)
         models = sorted({str(e.get("model")) for e in events if e.get("model")})
-        call_id = f"{self.run_id}-{stage}-codex-{n}"
-        status = f"ABORTED_{abort}" if abort else "TIMEOUT" if timed_out else f"REVIEW_{result['status']}"
-        self.log("agent_calls.jsonl", {
+        status = ("PAUSED_USAGE_LIMIT" if pause else f"ABORTED_{abort}" if abort else "TIMEOUT" if timed_out
+                  else f"REVIEW_{result['status']}")
+        err_text = mask(" ".join(dict.fromkeys(m for m in codex_errors(events) if m))[:300], self.secrets)
+        call = {
             "stage": stage, "call_id": call_id, "role": "review", "agent": "codex",
-            "task_type": "INITIAL_REVIEW" if n == 1 else "RE_REVIEW", "model_requested": codex["model"],
+            "task_type": a["task_type"], "model_requested": codex["model"],
             "effort_requested": codex.get("reasoning_effort") or "cli_default",
             "model_reported": models[0] if len(models) == 1 else (models or None),
             "auth_method": "CODEX_API_KEY", "started_at": started.isoformat(), "duration_ms": round(wall * 1000),
             "exit_code": rc, "timed_out": timed_out, "status": status, "abort_reason": abort,
             "snapshot_id": tree, "review_status": result["status"], "parse_error": result["parse_error"],
             "findings": len(result["findings"]), "stream_parse_errors": bad,
-            "raw_log_path": _rel(raw_path, self.repo_root), **usage})
+            "raw_log_path": _rel(raw_path, self.repo_root), **self._attempt_fields(a), **usage}
+        if abort == "USAGE_LIMIT":
+            call.update(usage_reset_text=err_text, usage_reset_at=ckp.parse_reset(err_text, datetime.now(timezone.utc)))
+        self.log("agent_calls.jsonl", call)
         if abort:
-            raise Abort(abort, f"{stage} Codex Review: " + mask(" ".join(
-                [m for m in (e.get("message") for e in events if e.get("type") == "error") if m])[:300], self.secrets))
-        return {**result, "call_id": call_id, "snapshot_id": tree, "duration_s": wall, "usage": usage}
+            self._record_failed(call, a, pause)
+            detail = f"{stage} Codex Review: " + err_text
+            raise Pause(detail, call) if pause else Abort(abort, detail)
+        return {**result, "call_id": call_id, "snapshot_id": tree, "duration_s": wall, "usage": usage,
+                "attempt": a["attempt"], "physical_attempt_id": a["physical_attempt_id"]}
 
     def check(self, stage: str, tree: str, kind: str, n: int, sdir: Path) -> dict:
         """Runner의 신뢰된 check: 스냅샷 복사본 + 재생성한 공개 테스트 DB + AI 인증 없는 env."""
@@ -468,19 +676,43 @@ class StageRunner:
     def run_stage(self, stage: str, start_tree: str, prev: dict) -> dict:
         sdir = self.raw / "runs" / self.run_id / stage
         sdir.mkdir(parents=True, exist_ok=True)
-        request = (self.repo_root / "prompts" / "scenarios" / f"{stage}.md").read_text(encoding="utf-8").strip()
+        # 현재 단계 파일 하나만 읽어 그대로 보낸다. 실행 중 확정 프롬프트가 바뀌었으면 이 단계를 시작하지 않는다
+        request, prompt_info = sp.load(self.prompts_dir, stage)
+        if prompt_info["prompts_version"] != self.prompts_version:
+            raise _StageAbort({"stage": stage, "completion_status": "ABORTED_PROMPT_VERSION_MISMATCH",
+                               "abort_reason": "PROMPT_VERSION_MISMATCH", **prompt_info,
+                               "failure_reason": f"실행 중 단계 프롬프트가 바뀌었다: {self.prompts_version} → "
+                                                 f"{prompt_info['prompts_version']}"},
+                              Abort("PROMPT_VERSION_MISMATCH", "실행 중 단계 프롬프트 버전이 바뀌었다"))
         review_on, harness_on = bool(self.cfg.get("review_agent")), bool(self.cfg.get("completion_gate"))
         t0 = time.monotonic()
+        # 재개한 단계면 이전 구간의 진행(시간·실패 호출·일시 중단)을 이어받는다
+        carried = self.rstate.get("stage_progress") or {}
+        carried = carried if carried.get("stage") == stage else {}
+        self.stage_ctx = {"stage": stage, "start_tree": start_tree, "prev": prev, "sdir": sdir,
+                          "prompt_file": prompt_info.get("prompt_file"), "progress": {"fixes": 0},
+                          "started_at": carried.get("started_at") or datetime.now(timezone.utc).isoformat(),
+                          "active_ms_before": carried.get("active_ms", 0),
+                          "checkpoint_ms": carried.get("checkpoint_ms", 0),
+                          "failed_calls": list(carried.get("failed_calls", []))}
+        self.journal = []
         calls, reviews, verifies, gates = [], [], [], []
         docs_read: set[str] = set()
         fixes, status, abort, tree, violations = 0, None, None, None, []
         route = None
 
         def next_claude(prompt, task_type):
+            self.stage_ctx["progress"]["fixes"] = fixes
             c = self.claude(stage, prompt, task_type, len(calls) + 1, sdir)
             calls.append(c)
             docs_read.update(c.get("docs_read", []))
             return c
+
+        def take():
+            return self._op("take", "", self.store.take)
+
+        def gate_record(*args):
+            return self._op("gate", f"{args[0]}-{args[1]}", lambda: self._gate_record(stage, *args))
 
         try:
             c = next_claude(request, "INITIAL_CODE")
@@ -488,37 +720,41 @@ class StageRunner:
                 if c["status"] in ("TIMEOUT", "AGENT_ERROR"):
                     status = c["status"]
                     break
-                tree = self.store.take()
+                tree = take()
                 if not review_on:
                     status = "AGENT_DONE"
                     break
                 v = None
                 if harness_on:
                     route = router.route(stage, [p for _, p in self.store.name_status(start_tree, tree)])
-                    v = self.check(stage, tree, "harness_verify", len(verifies) + 1, sdir)
+                    k = len(verifies) + 1
+                    v = self._op("check", f"harness_verify-{k}",
+                                 lambda: self.check(stage, tree, "harness_verify", k, sdir))
                     verifies.append(v)
-                    violations, _ = self.policy(tree, start_tree, prev["passed"], v["tests"])
+                    violations, _ = self._op("policy", tree, lambda: list(
+                        self.policy(tree, start_tree, prev["passed"], v["tests"])))
                     pre = gate.decide(snapshot_id=tree, current_snapshot_id=tree, verify=v, review=None,
                                       policy_violations=violations, required_docs=route["required_docs"],
                                       docs_read=sorted(docs_read), blocking_severities=self.blocking)
                     unmet = [r for r in pre["reasons"] if not r["code"].startswith("REVIEW_")]
                     if unmet:
-                        gates.append(self._gate_record(stage, "pre_review", tree, unmet, route, docs_read, v, None,
-                                                       violations, fixes))
+                        gates.append(gate_record("pre_review", tree, unmet, route, docs_read, v, None,
+                                                 violations, fixes))
                         if fixes >= self.max_fixes:
                             status = "GATE_BLOCKED"
                             break
                         fixes += 1
                         c = next_claude(gate.fix_prompt(self.repo_root, request, unmet, v["tail"]), "FIX")
                         continue
+                self.stage_ctx["progress"]["fixes"] = fixes
                 r = self.review(stage, request, tree, start_tree, len(reviews) + 1, sdir)
                 reviews.append(r)
                 if harness_on:
-                    dec = gate.decide(snapshot_id=tree, current_snapshot_id=self.store.take(), verify=v, review=r,
+                    dec = gate.decide(snapshot_id=tree, current_snapshot_id=take(), verify=v, review=r,
                                       policy_violations=violations, required_docs=route["required_docs"],
                                       docs_read=sorted(docs_read), blocking_severities=self.blocking)
-                    gates.append(self._gate_record(stage, "final", tree, dec["reasons"], route, docs_read, v, r,
-                                                   violations, fixes))
+                    gates.append(gate_record("final", tree, dec["reasons"], route, docs_read, v, r,
+                                             violations, fixes))
                     if dec["approved"]:
                         status = "COMPLETED"
                         break
@@ -534,12 +770,23 @@ class StageRunner:
                 fixes += 1
                 r["fix_requested"] = True
                 c = next_claude(rv.fix_prompt(self.repo_root, request, r), "FIX")
+            if self.replay:  # 기록이 남았는데 흐름이 끝났다 → 재개 결과를 믿을 수 없다
+                raise Abort("RESUME_MISMATCH", f"재생하지 않은 기록이 남았다: {[e['kind'] for e in self.replay]}")
+        except Pause as p:
+            sc = self.stage_ctx
+            p.stage_progress = {"stage": stage, "started_at": sc["started_at"],
+                                "active_ms": sc["active_ms_before"] + round((time.monotonic() - t0) * 1000),
+                                "checkpoint_ms": sc["checkpoint_ms"], "failed_calls": sc["failed_calls"]}
+            raise
         except Abort as a:
             abort, status = a, f"ABORTED_{a.reason}"
         except (subprocess.CalledProcessError, OSError) as e:
             a = Abort("INFRA_FAILURE", f"Runner 내부 오류: {getattr(e, 'stderr', '') or e}")
             abort, status = a, f"ABORTED_{a.reason}"
-        dev_ms = round((time.monotonic() - t0) * 1000)
+        sc = self.stage_ctx
+        active_ms = sc["active_ms_before"] + round((time.monotonic() - t0) * 1000)
+        wall_ms = round((datetime.now(timezone.utc) - datetime.fromisoformat(sc["started_at"])).total_seconds() * 1000)
+        dev_ms = active_ms - sc["checkpoint_ms"]  # 체크포인트 저장 시간은 개발 시간에서 뺀다(재개 정책 이전 실행과 비교)
 
         for r in reviews:
             for i, f in enumerate(r["findings"], 1):
@@ -548,7 +795,7 @@ class StageRunner:
                     "finding_id": f"{r['call_id']}-F{i}", **f, "blocking": f["severity"] in self.blocking,
                     "fix_requested": bool(r.get("fix_requested")), "classification": None, "resolved": None})
 
-        m = {"stage": stage, "completion_status": status,
+        m = {"stage": stage, "completion_status": status, **prompt_info,
              "failure_reason": abort.detail if abort else None, "abort_reason": abort.reason if abort else None}
         tree = None
         try:
@@ -568,9 +815,33 @@ class StageRunner:
 
         dev = [c for c in calls if c["task_type"] == "INITIAL_CODE"]
         fix = [c for c in calls if c["task_type"] == "FIX"]
-        claude_tokens = [c["total_tokens"] for c in calls]
-        codex_tokens = [r["usage"]["total_tokens"] for r in reviews]
+        failed = sc["failed_calls"]  # 이용 한도로 멈춘 시도·중단된 호출: 보고된 토큰을 합계에 넣는다
+        claude_tokens = [c["total_tokens"] for c in calls] + [f["total_tokens"] for f in failed if f["agent"] == "claude"]
+        codex_tokens = [r["usage"]["total_tokens"] for r in reviews] + \
+            [f["total_tokens"] for f in failed if f["agent"] == "codex"]
         all_tokens = claude_tokens + codex_tokens
+        known = [t for t in all_tokens if t is not None]
+        pauses = [p for p in self.rstate.get("pauses", []) if p.get("stage") == stage]
+        resumes = [r for r in self.rstate.get("resumes", []) if r.get("stage") == stage]
+        m.update({
+            # 일시 중단·재개 (재개 프로토콜). 대기 시간은 개발 시간에 넣지 않는다
+            "protocol_version": ckp.PROTOCOL_VERSION,
+            "pause_count": len(pauses), "resume_count": len([r for r in resumes if r.get("ok")]),
+            "usage_limit_count": sum(1 for f in failed if f.get("abort_reason") == "USAGE_LIMIT"),
+            "usage_limit_retry_count": sum(1 for c in calls if (c.get("attempt") or 1) > 1)
+            + sum(1 for r in reviews if (r.get("attempt") or 1) > 1),
+            "ai_physical_calls": len(calls) + len(reviews) + len(failed),
+            "logical_ai_calls": len(calls) + len(reviews),
+            "paused_at": [p["paused_at"] for p in pauses], "resumed_at": [p.get("resumed_at") for p in pauses],
+            "resumed_from_call_id": [p["physical_attempt_id"] for p in pauses],
+            "active_duration_ms": active_ms, "wall_clock_duration_ms": wall_ms,
+            "paused_duration_ms": max(0, wall_ms - active_ms), "checkpoint_time_ms": sc["checkpoint_ms"],
+            "checkpoint_id": self.rstate.get("latest_checkpoint") if self.checkpoints else None,
+            "checkpoint_validation_status": resumes[-1].get("checkpoint_validation_status") if resumes else None,
+            "rollback_status": resumes[-1].get("rollback_status") if resumes else None,
+            "total_tokens_reported": sum(known) if known else None,
+            "usage_unknown_calls": len(all_tokens) - len(known),
+        })
         m.update({
             "models_used": sorted({x for c in calls for x in c["models_used"]}),
             "model_requested": self.settings["claude"]["model"],
@@ -698,52 +969,251 @@ class _StageAbort(Exception):
         self.metrics, self.abort = metrics, abort
 
 
+def versions_now(group: str, cfg: dict, settings: dict, env: dict, repo_root: Path, baseline_commit: str,
+                 profile: dict, skip_evaluation: bool) -> dict:
+    """재개할 때 일시 중단 시점과 같아야 하는 실험 조건 (어느 하나라도 다르면 재개를 거부한다)."""
+    pdir = sp.prompts_dir_from(env)
+    return {
+        "protocol_version": ckp.PROTOCOL_VERSION, "baseline_commit": baseline_commit,
+        "pinned": {k: v for k, v in (settings.get("pinned") or {}).items() if not k.startswith("_")},
+        "eval_version": None if skip_evaluation else evaluate.eval_version(evaluate.eval_dir_from(env)),
+        "prompts_version": sp.prompts_version(pdir) if pdir else None,
+        "settings_sha256": ckp.sha256_bytes(ckp.canonical(settings)),
+        "group_config_sha256": ckp.sha256_bytes(ckp.canonical(cfg)),
+        "runner_code_sha256": code_sha256(repo_root),
+        "claude_model": settings["claude"]["model"], "claude_effort": settings["claude"].get("effort"),
+        "claude_timeout_s": settings["claude"]["call_timeout_s"],
+        "codex_model": settings["codex"]["model"], "codex_effort": settings["codex"].get("reasoning_effort"),
+        "codex_timeout_s": settings["codex"]["timeout_s"],
+        "max_fixes_per_stage": settings["limits"]["max_fixes_per_stage"],
+        "image": profile.get("image"), "skip_evaluation": skip_evaluation, "group": group,
+    }
+
+
+def _host_secrets(env: dict) -> list[str]:
+    return [v for k, v in env.items() if v and (k in HOST_SECRET_NAMES or
+            (k.startswith("EXPERIMENT_") and k.endswith("_DB_PASSWORD")))]
+
+
+def _refuse(event: dict | None, runs_log: Path, status: str, problems: list[str], rc: int = 5,
+            as_list: bool = False) -> int:
+    if event is not None:
+        event.update(status=status, error=problems if as_list or len(problems) != 1 else problems[0])
+        log_event(event, [], runs_log)
+    for p in problems:
+        print(f"[중단] {p}", file=sys.stderr)
+    return rc
+
+
 def run_stages(group: str, repeat: int, stages: list[str], *, env: dict, repo_root: Path, setup,
                runs_log: Path, agent_launcher=stream_container, review_launcher=stream_container,
                check_launcher=run_container, results_dir: Path | None = None, db_reset=None,
-               evaluator_factory=None, skip_evaluation: bool = False, preflight=launch.preflight) -> int:
+               evaluator_factory=None, skip_evaluation: bool = False, preflight=launch.preflight,
+               db_snapshot=None, db_restore=None, container_check=default_container_check,
+               checkpoint_root: Path | None = None) -> int:
+    """새 실행 (S1부터). 이용 한도로 멈추면 종료 코드 7, resume_stages로 이어서 실행한다."""
     settings = load_settings(repo_root)
     cfg = json.loads((repo_root / "experiments" / group / "config.json").read_text(encoding="utf-8"))
     problems = validate(group, stages, cfg, settings, env, repo_root, skip_evaluation, repeat)
     if problems:
-        log_event({"event": "run", "group": group, "repeat": repeat, "status": "ABORTED_CONFIG",
-                   "error": problems}, [], runs_log)
-        for p in problems:
-            print(f"[중단] {p}", file=sys.stderr)
-        return 5
+        return _refuse({"event": "run", "group": group, "repeat": repeat}, runs_log, "ABORTED_CONFIG", problems,
+                       as_list=True)
 
     ctx = setup()
     if isinstance(ctx, int):
         return ctx
-    run_id, profile = ctx["run_id"], ctx["profile"]
     results_dir = results_dir or (repo_root / "results" / "raw")
     event = ctx["event"]
+    pdir = sp.prompts_dir_from(env)
+    if sp._overlaps(pdir, Path(ctx["workspace_root"])):
+        return _refuse(event, runs_log, "ABORTED_CONFIG", ["확정 단계 프롬프트 폴더가 작업 공간 루트와 겹친다"])
     pinned_base = (settings.get("pinned") or {}).get("baseline_commit")
     if pinned_base and ctx["baseline_commit"] != pinned_base:
         # A/B/C가 같은 초기 코드에서 시작해야 한다(O-6). baseline/·docs/가 고정 후 바뀌었다.
-        event.update(status="ABORTED_CONFIG", error=f"baseline 커밋이 고정값과 다르다: {ctx['baseline_commit']} ≠ {pinned_base}")
-        log_event(event, [], runs_log)
-        print(f"[중단] {event['error']}", file=sys.stderr)
-        return 5
+        return _refuse(event, runs_log, "ABORTED_CONFIG",
+                       [f"baseline 커밋이 고정값과 다르다: {ctx['baseline_commit']} ≠ {pinned_base}"])
+    store = ckp.CheckpointStore(checkpoint_root or results_dir.parent / "checkpoints", ctx["run_id"],
+                                _host_secrets(env))
+    if sp._overlaps(store.dir, Path(ctx["workspace_root"])):
+        return _refuse(event, runs_log, "ABORTED_CONFIG", ["체크포인트 폴더가 작업 공간 루트와 겹친다"])
+    versions = versions_now(group, cfg, settings, env, repo_root, ctx["baseline_commit"], ctx["profile"],
+                            skip_evaluation)
+    rstate = {"protocol_version": ckp.PROTOCOL_VERSION, "run_id": ctx["run_id"], "group": group, "repeat": repeat,
+              "stages": stages, "skip_evaluation": skip_evaluation, "status": "RUNNING",
+              "workspace": str(ctx["ws"]), "workspace_root": str(ctx["workspace_root"]),
+              "baseline_commit": ctx["baseline_commit"], "versions": versions, "stages_done": [],
+              "attempts": {}, "pauses": [], "resumes": [], "stage_progress": None, "latest_checkpoint": None,
+              "run_event": {k: event.get(k) for k in ("run_id", "group", "repeat", "baseline_commit", "admin_commit",
+                                                      "profile", "image", "db_initial_state")},
+              "created_at": ckp.now_iso(), "segments": []}
+    return _execute(group, repeat, stages, env=env, repo_root=repo_root, settings=settings, cfg=cfg, ctx=ctx,
+                    event=event, runs_log=runs_log, results_dir=results_dir, store=store, rstate=rstate,
+                    resume=None, launchers=(agent_launcher, review_launcher, check_launcher), db_reset=db_reset,
+                    evaluator_factory=evaluator_factory, skip_evaluation=skip_evaluation, preflight=preflight,
+                    db_snapshot=db_snapshot, db_restore=db_restore, container_check=container_check)
+
+
+def resume_stages(run_id: str, *, env: dict, repo_root: Path, runs_log: Path, results_dir: Path | None = None,
+                  agent_launcher=stream_container, review_launcher=stream_container, check_launcher=run_container,
+                  db_reset=None, evaluator_factory=None, preflight=launch.preflight, db_snapshot=None,
+                  db_restore=None, container_check=default_container_check, checkpoint_root: Path | None = None,
+                  intervention_minutes: float | None = None, profile: dict | None = None) -> int:
+    """일시 중단(PAUSED_USAGE_LIMIT)된 실행을 같은 run_id로 이어서 실행한다. 작업 공간·DB를 새로 만들지 않는다."""
+    results_dir = results_dir or (repo_root / "results" / "raw")
+    store = ckp.CheckpointStore(checkpoint_root or results_dir.parent / "checkpoints", run_id, _host_secrets(env))
+    lock = store.lock()
+    try:
+        lock.acquire()  # 원래 실행이나 다른 재개가 아직 돌고 있으면 여기서 막힌다
+    except ckp.CheckpointError as e:
+        return _refuse(None, runs_log, "", [str(e)])
+    try:
+        try:
+            state = store.load_state()
+        except ckp.CheckpointError as e:
+            return _refuse(None, runs_log, "", [str(e)])
+        if state.get("status") not in ("PAUSED_USAGE_LIMIT", "RESUMING"):
+            return _refuse(None, runs_log, "", [f"재개할 수 있는 상태가 아니다: {state.get('status')} "
+                                                "(이용 한도로 일시 중단된 실행만 재개한다)"])
+        group, repeat, stages = state["group"], state["repeat"], state["stages"]
+        skip_evaluation = state["skip_evaluation"]
+        settings = load_settings(repo_root)
+        cfg = json.loads((repo_root / "experiments" / group / "config.json").read_text(encoding="utf-8"))
+        event = {"event": "run", **state["run_event"], "status": "RESUMING", "segment": len(state["segments"]) + 1,
+                 "resumed": True, "protocol_version": ckp.PROTOCOL_VERSION}
+        resume_rec = {"stage": state.get("current_stage"), "started_at": ckp.now_iso(), "ok": False,
+                      "checkpoint_id": None, "checkpoint_validation_status": None, "rollback_status": None}
+
+        def refuse(problems, status="RESUME_REFUSED"):
+            resume_rec.update(error=problems)
+            state["resumes"].append(resume_rec)
+            store.save_state(state)
+            return _refuse(event, runs_log, status, problems)
+
+        # 1. 설정·인증·고정값 (새 실행과 같은 검사)
+        problems = validate(group, stages, cfg, settings, env, repo_root, skip_evaluation, repeat)
+        if problems:
+            return refuse(problems)
+        # 2. 체크포인트 손상 여부와 일시 중단 지점 일치
+        cp_dir = store.latest()
+        if cp_dir is None:
+            return refuse(["체크포인트가 없다"])
+        resume_rec["checkpoint_id"] = cp_dir.name
+        try:
+            body = store.verify(cp_dir)
+        except ckp.CheckpointError as e:
+            resume_rec["checkpoint_validation_status"] = "CORRUPT"
+            return refuse([f"체크포인트 검증 실패: {e}"])
+        pause = state["pauses"][-1] if state["pauses"] else None
+        if not pause or body["next_call"]["physical_attempt_id"] != pause["physical_attempt_id"]:
+            resume_rec["checkpoint_validation_status"] = "MISMATCH"
+            return refuse(["마지막 체크포인트가 일시 중단된 호출 직전 체크포인트가 아니다"])
+        # 3. 실험 조건·버전 고정값 (Runner 코드·설정·모델·평가·프롬프트·baseline)
+        prof = profile or launch.load_profile(cfg["sandbox_profile"])
+        now_v = versions_now(group, cfg, settings, env, repo_root, state["baseline_commit"], prof, skip_evaluation)
+        diff = sorted(k for k in set(now_v) | set(body["versions"]) if now_v.get(k) != body["versions"].get(k))
+        if diff:
+            resume_rec["checkpoint_validation_status"] = "VERSION_MISMATCH"
+            return refuse([f"일시 중단 때와 실험 조건이 다르다: {', '.join(diff)}"])
+        resume_rec["checkpoint_validation_status"] = "VERIFIED"
+        # 4. 이 실행이 띄운 컨테이너가 남아 있으면 외부 부작용을 되돌릴 수 없다
+        leftovers = container_check(run_id) if container_check else []
+        if leftovers:
+            return refuse([f"이 실행의 컨테이너가 남아 있다(직접 확인 후 정리): {leftovers}"])
+        ws, root = Path(state["workspace"]), Path(state["workspace_root"])
+        removed = []
+        for pat in (f".review-{run_id}-*", f".check-{run_id}-*", f".leak-{run_id}-*", f".snapcopy-{run_id}-*"):
+            for p in root.glob(pat):  # Runner가 만든 임시 복사본(앞 프로세스가 지우지 못한 것)
+                if p.is_dir():
+                    _remove(p)
+                else:
+                    p.unlink(missing_ok=True)
+                removed.append(p.name)
+        resume_rec["runner_temp_removed"] = removed
+        pf = [p for pr in [prof] for p in preflight(pr)]
+        if pf:
+            return refuse(pf, "ABORTED_SANDBOX_PREFLIGHT")
+        # 5. 호출 직전 상태로 복원 (작업 공간 전체 + 그 실험군 개발·테스트 DB) 후 일치 확인
+        state["status"] = "RESUMING"
+        store.save_state(state)
+        try:
+            resume_rec["workspace_restore"] = ckp.restore_workspace(ws, cp_dir / body["workspace"]["archive"],
+                                                                    store.load_manifest(cp_dir, body))
+            restore = db_restore or default_db_restore(env, repo_root, run_id)
+            resume_rec["db_restore"] = {}
+            for role in sorted(body["databases"]):
+                r = restore(group, role, store.db_dump(cp_dir, body, role))
+                resume_rec["db_restore"][role] = {"ok": True, **({k: r.get(k) for k in ("restored_sha256",)}
+                                                                if isinstance(r, dict) else {})}
+            from workspace import verify_workspace
+            iso = verify_workspace(ws, repo_root=repo_root, expected_baseline=state["baseline_commit"])
+            if iso.errors:
+                raise ckp.CheckpointError(f"복원한 작업 공간의 격리 검사 실패: {iso.errors[:3]}")
+        except (ckp.CheckpointError, DbCheckError, OSError, tarfile.TarError) as e:
+            resume_rec["rollback_status"] = "FAILED"
+            state["status"] = "PAUSED_USAGE_LIMIT"  # 복원이 끝나지 않았다 → 재개하지 않고 일시 중단 상태로 둔다
+            return refuse([f"호출 직전 상태로 복원하지 못해 재개하지 않는다: {e}"])
+        resume_rec.update(rollback_status="RESTORED_VERIFIED", ok=True, resumed_at=ckp.now_iso())
+        pause["resumed_at"] = resume_rec["resumed_at"]
+        state["resumes"].append(resume_rec)
+        store.save_state(state)
+        log_event({"event": "human_intervention", "run_id": run_id, "group": group, "repeat": repeat,
+                   "stage": state.get("current_stage"), "type": "RESUME", "minutes": intervention_minutes,
+                   "reason": f"이용 한도 일시 중단 후 재개 ({pause['physical_attempt_id']}, {cp_dir.name})",
+                   "protocol_violation": False, "automatic": True}, [], results_dir / "human_interventions.jsonl")
+        ctx = {"run_id": run_id, "ws": ws, "workspace_root": root, "profile": prof, "event": event,
+               "baseline_commit": state["baseline_commit"],
+               "agent_env": build_agent_env(group, "dev", env=env, proxy_env=prof.get("proxy_env"))}
+        return _execute(group, repeat, stages, env=env, repo_root=repo_root, settings=settings, cfg=cfg, ctx=ctx,
+                        event=event, runs_log=runs_log, results_dir=results_dir, store=store, rstate=state,
+                        resume={"body": body, "cp_dir": cp_dir}, lock=lock,
+                        launchers=(agent_launcher, review_launcher, check_launcher), db_reset=db_reset,
+                        evaluator_factory=evaluator_factory, skip_evaluation=skip_evaluation, preflight=preflight,
+                        db_snapshot=db_snapshot, db_restore=db_restore, container_check=container_check)
+    finally:
+        lock.release()
+
+
+def _execute(group, repeat, stages, *, env, repo_root, settings, cfg, ctx, event, runs_log, results_dir, store,
+             rstate, resume, launchers, db_reset, evaluator_factory, skip_evaluation, preflight, db_snapshot,
+             db_restore, container_check, lock=None) -> int:
+    run_id, profile = ctx["run_id"], ctx["profile"]
     extra_profiles = ([launch.load_profile("review")] if cfg.get("review_agent") else []) + \
                      ([launch.load_profile("eval")] if not skip_evaluation else [])
     pf = [p for prof in extra_profiles for p in preflight(prof)]
     if pf:
-        event.update(status="ABORTED_SANDBOX_PREFLIGHT", error=pf)
-        log_event(event, [], runs_log)
-        for p in pf:
-            print(f"[중단] {p}", file=sys.stderr)
-        return 3
+        return _refuse(event, runs_log, "ABORTED_SANDBOX_PREFLIGHT", pf, 3, as_list=True)
+    own_lock = None
+    if lock is None:  # 새 실행: 같은 run_id의 재개와 동시에 돌지 않게 잠근다
+        own_lock = store.lock()
+        try:
+            own_lock.acquire()
+        except ckp.CheckpointError as e:
+            return _refuse(event, runs_log, "ABORTED_CONFIG", [str(e)])
+    try:
+        return _loop(group, repeat, stages, env=env, repo_root=repo_root, settings=settings, cfg=cfg, ctx=ctx,
+                     event=event, runs_log=runs_log, results_dir=results_dir, store=store, rstate=rstate,
+                     resume=resume, launchers=launchers, db_reset=db_reset, evaluator_factory=evaluator_factory,
+                     skip_evaluation=skip_evaluation, preflight=preflight, db_snapshot=db_snapshot,
+                     extra_profiles=extra_profiles)
+    finally:
+        if own_lock:
+            own_lock.release()
 
+
+def _loop(group, repeat, stages, *, env, repo_root, settings, cfg, ctx, event, runs_log, results_dir, store, rstate,
+          resume, launchers, db_reset, evaluator_factory, skip_evaluation, preflight, db_snapshot,
+          extra_profiles) -> int:
+    run_id, profile = ctx["run_id"], ctx["profile"]
+    pdir = sp.prompts_dir_from(env)
     agent_env = ctx["agent_env"]
     check_env = build_agent_env(group, "check", env=env, proxy_env=profile.get("proxy_env"))
     review_env = build_agent_env(group, "review", env=env, proxy_env=launch.load_profile("review").get("proxy_env")) \
         if cfg.get("review_agent") else None
-    secrets = [agent_env[k] for k in SECRET_ENV_NAMES if agent_env.get(k)]
-    secrets += [v for k, v in env.items() if v and (k in HOST_SECRET_NAMES or
-                (k.startswith("EXPERIMENT_") and k.endswith("_DB_PASSWORD")))]
+    secrets = [agent_env[k] for k in SECRET_ENV_NAMES if agent_env.get(k)] + _host_secrets(env)
     ctx.update(secrets=secrets, auth_method=next(k for k in DEV_AUTH if agent_env.get(k)))
+    store.secrets = secrets
     db_reset = db_reset or (lambda g, role: reset_role_database(g, role, env=env, repo_root=repo_root, run_id=run_id))
+    db_snapshot = db_snapshot or default_db_snapshot(env, repo_root)
     evaluator = None
     if not skip_evaluation:
         evaluator = (evaluator_factory or (lambda: evaluate.Evaluator(
@@ -755,7 +1225,14 @@ def run_stages(group: str, repeat: int, stages: list[str], *, env: dict, repo_ro
                            for k, v in settings.items() if isinstance(v, dict)},
                  auth_method=ctx["auth_method"], env_names=sorted(agent_env),
                  eval_version=evaluate.eval_version(evaluate.eval_dir_from(env)) if evaluator else None,
-                 skip_evaluation=skip_evaluation, started_at=datetime.now(timezone.utc).isoformat())
+                 prompts_version=sp.prompts_version(pdir), prompts_dir=pdir.name,
+                 prompt_files={st: {"file": f.name, "sha256": sp.file_sha256(f)}
+                               for st, f in sorted(sp.stage_files(pdir).items()) if st in stages},
+                 skip_evaluation=skip_evaluation, started_at=datetime.now(timezone.utc).isoformat(),
+                 protocol_version=ckp.PROTOCOL_VERSION, checkpoint_dir=_rel(store.dir, repo_root))
+    rstate["segments"].append({"started_at": event["started_at"], "resumed": bool(resume)})
+    rstate["status"] = "RUNNING"
+    store.save_state(rstate)
     forbidden = [repo_root, ctx["workspace_root"]]
     rc = 0
     with ExitStack() as stack:
@@ -764,22 +1241,33 @@ def run_stages(group: str, repeat: int, stages: list[str], *, env: dict, repo_ro
         if review_env is not None:
             files["review"] = stack.enter_context(env_file(review_env, forbidden_dirs=forbidden))
         runner = StageRunner(group=group, repeat=repeat, cfg=cfg, settings=settings, env=env, repo_root=repo_root,
-                             ctx=ctx, results_dir=results_dir,
-                             launchers=(agent_launcher, review_launcher, check_launcher),
-                             db_reset=db_reset, evaluator=evaluator, files=files)
-        start_tree = runner.store.baseline_tree
-        prev = {"tests": {}, "passed": set(), "eval": None}
-        done = []
-        for stage in stages:
+                             ctx=ctx, results_dir=results_dir, launchers=launchers,
+                             db_reset=db_reset, evaluator=evaluator, files=files, checkpoints=store,
+                             db_snapshot=db_snapshot, rstate=rstate, versions=rstate["versions"])
+        if resume:  # 끝난 단계는 건너뛰고, 중단된 단계는 체크포인트의 기록을 재생한 뒤 중단된 호출부터 실행
+            body = resume["body"]
+            done = list(body["stages_done"])
+            start_tree, prev = body["stage_start_tree"], _deser_prev(body["prev"])
+            todo = stages[stages.index(body["stage"]):]
+            runner.replay = list(body["journal"])
+        else:
+            done, start_tree, prev, todo = [], runner.store.baseline_tree, {"tests": {}, "passed": set(), "eval": None}, stages
+        for stage in todo:
             pf = [p for prof in [profile] + extra_profiles for p in preflight(prof)]
             try:
                 if pf:
                     raise _StageAbort({"stage": stage, "completion_status": "ABORTED_INFRA_FAILURE",
                                        "abort_reason": "INFRA_FAILURE", "failure_reason": "; ".join(pf)},
                                       Abort("INFRA_FAILURE", "; ".join(pf)))
-                prev["passed_before"] = set(prev["passed"])
+                if not runner.replay:
+                    prev["passed_before"] = set(prev["passed"])
+                rstate["stages_done"] = done
                 m = runner.run_stage(stage, start_tree, prev)
+            except Pause as p:
+                rc = _pause(p, stage, stages, done, runner, store, rstate, event, db_snapshot, group)
+                break
             except _StageAbort as sa:
+                sa.metrics.setdefault("protocol_version", ckp.PROTOCOL_VERSION)
                 runner.log("stage_metrics.jsonl", sa.metrics)
                 event.update(status=f"ABORTED_{sa.abort.reason}", error=sa.abort.detail, stages_done=done,
                              stages_not_run=stages[stages.index(stage) + 1:])
@@ -789,11 +1277,49 @@ def run_stages(group: str, repeat: int, stages: list[str], *, env: dict, repo_ro
             start_tree = m.pop("stage_end_tree")
             runner.log("stage_metrics.jsonl", m)
             done.append(stage)
+            rstate.update(stages_done=list(done), stage_progress=None)
+            store.save_state(rstate)
             print(f"[{stage}] {m['completion_status']} · 토큰 {m['total_tokens']} · Agent 테스트 "
                   f"{m.get('agent_tests_passed')}/{m.get('agent_tests_total')} · 외부 평가 "
                   f"{m.get('external_evaluation')} {m.get('passed_tests')}/{m.get('required_tests')}", file=sys.stderr)
         else:
             event.update(status="FINISHED", stages_done=done)
+    if rc != EXIT_PAUSED:
+        rstate["status"] = event["status"]
+        rstate["segments"][-1]["ended_at"] = ckp.now_iso()
+        store.save_state(rstate)
     event["finished_at"] = datetime.now(timezone.utc).isoformat()
     log_event(event, secrets, runs_log)
     return rc
+
+
+def _pause(p: Pause, stage, stages, done, runner, store, rstate, event, db_snapshot, group) -> int:
+    """일시 중단: 중단 시점 상태를 따로 보존하고 실행 상태를 PAUSED_USAGE_LIMIT로 남긴 뒤 종료한다(대기·재호출 없음)."""
+    a = p.attempt
+    rec = {"stage": stage, "physical_attempt_id": a["physical_attempt_id"], "logical_call_id": a["logical_call_id"],
+           "agent": a["agent"], "task_type": a["task_type"], "paused_at": ckp.now_iso(),
+           "usage_reset_text": a.get("usage_reset_text"), "usage_reset_at": a.get("usage_reset_at"),
+           "checkpoint_id": a.get("checkpoint_id"), "resumed_at": None}
+    try:
+        cp_dir = store.latest()
+        body = ckp.read_sealed(cp_dir / ckp.CHECKPOINT_FILE) if cp_dir else None
+        snap = store.save_interrupted(a["physical_attempt_id"], runner.ws, db_snapshot(group) if db_snapshot else {},
+                                      cp_dir, body)
+        rec["interrupted"] = {"dir": snap["dir"],
+                              "workspace_changes": {k: v for k, v in (snap.get("workspace_changes") or {}).items()},
+                              "db_changed": {r: d["changed_since_checkpoint"] for r, d in snap["databases"].items()}}
+    except Exception as e:  # noqa: BLE001 - 보존에 실패해도 일시 중단 자체는 기록한다(재개 시 체크포인트로 복원)
+        rec["interrupted_error"] = f"{type(e).__name__}: {mask(str(e), runner.secrets)[:300]}"
+    rstate["pauses"].append(rec)
+    rstate.update(status="PAUSED_USAGE_LIMIT", current_stage=stage, stage_progress=p.stage_progress,
+                  stages_done=list(done))
+    rstate["segments"][-1]["ended_at"] = rec["paused_at"]
+    store.save_state(rstate)
+    event.update(status="PAUSED_USAGE_LIMIT", error=p.detail, stages_done=done,
+                 stages_not_run=stages[stages.index(stage):], paused_stage=stage,
+                 paused_call=a["physical_attempt_id"], usage_reset_text=a.get("usage_reset_text"),
+                 usage_reset_at=a.get("usage_reset_at"), checkpoint_id=a.get("checkpoint_id"),
+                 resume_command=f"python3 runner/run_experiment.py --resume {runner.run_id}")
+    print(f"[{stage}] 일시 중단: 이용 한도 ({a.get('usage_reset_text') or ''}). 한도가 풀린 뒤 "
+          f"python3 runner/run_experiment.py --resume {runner.run_id}", file=sys.stderr)
+    return EXIT_PAUSED

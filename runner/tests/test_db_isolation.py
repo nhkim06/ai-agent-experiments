@@ -453,6 +453,32 @@ class MysqlIsolationIntegrationTest(unittest.TestCase):
         finally:
             b.run("DROP TABLE keep_me", database="ai_agent_test_b")
 
+    def test_checkpoint_dump_restores_schema_and_data_of_own_database_only(self):
+        # USAGE_LIMIT 재개: 호출 전 덤프 -> 호출 중 스키마·데이터 변경 -> 복원 후 같은 덤프
+        a, b = self.group("A"), self.group("B")
+        self.assertTrue(a.run("CREATE TABLE point (id INT PRIMARY KEY, amount BIGINT, memo VARCHAR(20));"
+                              "INSERT INTO point VALUES (1, 100, '한글'), (2, 200, NULL);", database="ai_agent_test_a").ok)
+        self.assertTrue(b.run("CREATE TABLE other_group (id INT)", database="ai_agent_test_b").ok)
+        try:
+            before = db.dump_role_database("A", "dev", env=self.env, repo_root=self.repo, admin=self.admin)
+            self.assertIn("CREATE TABLE `point`", before)
+            self.assertEqual(before, db.dump_role_database("A", "dev", env=self.env, repo_root=self.repo, admin=self.admin))
+            self.assertTrue(a.run("ALTER TABLE point ADD COLUMN extra INT; UPDATE point SET amount = 0;"
+                                  "DELETE FROM point WHERE id = 2; CREATE TABLE added (id INT);",
+                                  database="ai_agent_test_a").ok)
+            rep = db.restore_role_database("A", "dev", before, env=self.env, repo_root=self.repo,
+                                           admin=self.admin, run_id="run-x", log_path=self.log)
+            self.assertTrue(rep["ok"], rep)
+            self.assertEqual(before, db.dump_role_database("A", "dev", env=self.env, repo_root=self.repo, admin=self.admin))
+            self.assertEqual(a.run("SELECT * FROM added", database="ai_agent_test_a").error_code, 1146)
+            self.assertEqual(a.run("SELECT id, amount FROM point ORDER BY id", database="ai_agent_test_a").rows(),
+                             [["1", "100"], ["2", "200"]])  # 복원 뒤에도 실험군 계정 권한 유지
+            self.assertTrue(b.run("SELECT * FROM other_group", database="ai_agent_test_b").ok)  # 다른 실험군 DB는 그대로
+            self.assertNotIn(self.env["RUNNER_DB_ADMIN_PASSWORD"], self.log.read_text(encoding="utf-8"))
+        finally:
+            b.run("DROP TABLE other_group", database="ai_agent_test_b")
+            a.run("DROP TABLE IF EXISTS point, added", database="ai_agent_test_a")
+
     def test_reset_failure_stops_the_run(self):
         env = {**self.env, "RUNNER_DB_ADMIN_PASSWORD": "wrong-password"}
         called = []

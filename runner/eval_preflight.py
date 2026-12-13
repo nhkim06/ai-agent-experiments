@@ -6,6 +6,9 @@
 
 점검 항목 (실험군마다)
   config        EVAL_PROJECT_DIR·EVAL_PYTHON·REFERENCE_PROJECT_DIR, 평가 버전 = pinned.eval_version
+                (확정 단계 프롬프트 STAGE_PROMPTS_DIR도 컨테이너에서 보이지 않는지 eval_container에서 확인)
+                평가 Python을 Runner와 같은 격리 모드(-I)로 실행해 pytest·requests·PyMySQL 버전이 requirements.txt와
+                같고 평가 venv 안에서 읽히는지 확인(python_packages). 모든 평가 Python 호출은 Evaluator._py(-I)를 쓴다
   db_isolation  9개 계정의 권한 분리·교차 접근 차단 (db.py check와 같다)
   trigger       관리자 계정으로 평가 DB에 점검용 테이블·트리거 생성 (binlog 환경에서 CREATE TRIGGER 권한)
   evaluator     평가 Python(EVAL_PYTHON)이 WSLENV로 EVAL_DB_*를 받아 평가자 계정으로 접속, 트리거가 보이고 동작함,
@@ -94,7 +97,9 @@ def check_group(group: str, env: dict, settings: dict) -> list[dict]:
     problems = (evaluate.config_problems(env, REPO_ROOT)
                 + evaluate.version_problems(settings, evaluate.eval_dir_from(env), 1)
                 + stages.reference_dir_problems(env, REPO_ROOT, 1))
-    out.append(step("config", not problems, problems=problems,
+    d = evaluate.eval_dir_from(env)
+    pkgs = evaluate.package_report(d, env) if d and evaluate.eval_python(d, env) else None
+    out.append(step("config", not problems, problems=problems, python_packages=pkgs,
                     eval_version=evaluate.eval_version(evaluate.eval_dir_from(env)) if evaluate.eval_dir_from(env) else None,
                     pinned=(settings.get("pinned") or {}).get("eval_version")))
     if problems:
@@ -138,7 +143,8 @@ def run_probe(profile: dict, ws: Path, script: str, name: str) -> tuple[subproce
 
 def check_containers(env: dict) -> list[dict]:
     out = []
-    private = [p for p in (env.get("EVAL_PROJECT_DIR"), env.get("REFERENCE_PROJECT_DIR")) if p]
+    private = [p for p in (env.get("EVAL_PROJECT_DIR"), env.get("REFERENCE_PROJECT_DIR"),
+                            env.get("STAGE_PROMPTS_DIR")) if p]
     root = default_workspace_root(REPO_ROOT)
     root.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".preflight-", dir=root) as tmp:
@@ -146,7 +152,7 @@ def check_containers(env: dict) -> list[dict]:
         prof = launch.load_profile("eval")
         script = ("test -e /mnt/c && echo MNT_C || true; test -e /var/run/docker.sock && echo DOCKER_SOCK || true; "
                   + "".join(f"test -e '{p}' && echo PRIVATE_VISIBLE || true; " for p in private)
-                  + "env | cut -d= -f1 | grep -E '^(EVAL_|REFERENCE_|RUNNER_|EXPERIMENT_)' || true; echo END")
+                  + "env | cut -d= -f1 | grep -E '^(EVAL_|REFERENCE_|RUNNER_|EXPERIMENT_|STAGE_PROMPTS)' || true; echo END")
         r, mounts = run_probe(prof, ws, script, "eval-preflight-eval")
         bad = [l for l in r.stdout.split() if l not in ("END",)]
         extra = [m for m in mounts if not (m.endswith("target=/workspace") or "target=/opt/gradle-home" in m)]

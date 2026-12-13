@@ -23,6 +23,11 @@
     EVAL_PROJECT_DIR   평가 프로젝트 경로 (WSL: /mnt/c/Users/<사용자>/Desktop/coding/ai-agent-private-evaluation)
     EVAL_PYTHON        pytest가 설치된 Python. 없으면 평가 프로젝트의 .venv/bin/python, .venv/Scripts/python.exe 순
                        (MySQL이 Windows에 있으면 Windows venv의 python.exe여야 평가자 계정 @localhost로 접속된다)
+                       평가 Python은 모두 격리 모드(-I)로 실행한다: 호스트의 PYTHONPATH·PYTHONHOME 등 PYTHON* 변수와
+                       사용자 site-packages를 무시하고 평가 venv의 패키지만 쓴다. Windows 사용자 환경의 PYTHONPATH는
+                       WSL에서 실행해도 Windows 프로세스에 전달되므로 환경 변수 정리만으로는 막을 수 없다.
+                       -I는 현재 폴더를 모듈 경로에 넣지 않으므로, 평가 프로젝트 폴더(cwd)만 명시적으로 넣고 모듈을
+                       실행한다(python_argv). 패키지 버전·경로는 config_problems가 requirements.txt와 대조한다
     EXPERIMENT_<G>_EVAL_DB_PASSWORD   실험군별 평가 DB 계정 비밀번호 (앱과 평가자 DB 검사가 같은 계정을 쓴다)
     RUNNER_DB_HOST / RUNNER_DB_PORT   평가자가 호스트에서 평가 DB에 접속할 주소 (기본 127.0.0.1:3306, 관리자와 같음)
 
@@ -89,6 +94,90 @@ def eval_python(eval_dir: Path, env: dict) -> str | None:
     return None
 
 
+# 평가 Python 격리 실행 (-I = -E -s -P). -m 대신 이 코드로 모듈을 실행해, 예전 `python -m`처럼 평가 프로젝트
+# 폴더(cwd)만 sys.path 맨 앞에 둔다. 사용: python -I -c RUN_MODULE <모듈> <인자...>
+PYTHON_ISOLATION = "-I"
+RUN_MODULE = ("import os, runpy, sys; sys.path.insert(0, os.getcwd()); sys.argv = sys.argv[1:]; "
+              "runpy.run_module(sys.argv[0], run_name='__main__', alter_sys=True)")
+# 평가에 쓰는 패키지 (배포 이름, import 이름)
+EVAL_PACKAGES = (("pytest", "pytest"), ("requests", "requests"), ("PyMySQL", "pymysql"))
+PACKAGE_CODE = r"""
+import importlib.metadata as md, importlib.util as iu, json, os, sys
+def inside(path):
+    p, root = os.path.normcase(os.path.abspath(path)), os.path.normcase(os.path.abspath(sys.prefix))
+    return p.startswith(root + os.sep)
+out = {"isolated": bool(sys.flags.isolated), "ignore_environment": bool(sys.flags.ignore_environment),
+       "no_user_site": bool(sys.flags.no_user_site), "prefix": sys.prefix, "base_prefix": sys.base_prefix,
+       "executable": sys.executable, "version": sys.version.split()[0], "packages": {}}
+for dist, mod in json.loads(sys.argv[1]):
+    info = {"version": None, "module_path": None, "dist_path": None}
+    try:
+        d = md.distribution(dist)
+        info["version"], info["dist_path"] = d.version, str(d.locate_file(""))
+    except md.PackageNotFoundError:
+        pass
+    spec = iu.find_spec(mod)
+    info["module_path"] = spec.origin if spec else None
+    info["in_env"] = bool(info["module_path"] and info["dist_path"] and inside(info["module_path"])
+                          and inside(info["dist_path"]))
+    out["packages"][dist] = info
+print(json.dumps(out))
+"""
+
+
+def python_argv(python: str, args: list[str]) -> list[str]:
+    """평가 Python 명령. 항상 격리 모드(-I). `-m 모듈`은 cwd를 경로에 넣는 RUN_MODULE로 바꾼다."""
+    if args[:1] == ["-m"]:
+        return [python, PYTHON_ISOLATION, "-c", RUN_MODULE, *args[1:]]
+    return [python, PYTHON_ISOLATION, *args]
+
+
+def required_packages(eval_dir: Path) -> dict[str, str]:
+    """평가 프로젝트 requirements.txt의 고정 버전 (이름 소문자 → 버전). 파일이 없으면 빈 dict."""
+    f = eval_dir / "requirements.txt"
+    if not f.is_file():
+        return {}
+    out = {}
+    for line in f.read_text(encoding="utf-8").splitlines():
+        m = re.match(r"^\s*([A-Za-z0-9_.-]+)\s*==\s*([^\s;#]+)", line)
+        if m:
+            out[m.group(1).lower()] = m.group(2)
+    return out
+
+
+def package_report(eval_dir: Path, env: dict, python: str | None = None) -> dict:
+    """평가 Python(격리 모드)에서 실제로 import되는 pytest·requests·PyMySQL의 버전과 경로."""
+    python = python or eval_python(eval_dir, env)
+    try:
+        r = subprocess.run(python_argv(python, ["-c", PACKAGE_CODE, json.dumps(EVAL_PACKAGES)]), cwd=eval_dir,
+                           capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120,
+                           env={**scrubbed_host_env(env), "PYTHONIOENCODING": "utf-8"})
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return {"error": type(e).__name__}
+    try:
+        return json.loads(r.stdout.strip().splitlines()[-1])
+    except (ValueError, IndexError):
+        return {"error": f"종료 코드 {r.returncode}: {r.stderr[-300:]}"}
+
+
+def package_problems(report: dict, required: dict[str, str]) -> list[str]:
+    if report.get("error"):
+        return [f"외부 평가: 평가 Python 패키지 확인 실패 ({report['error']})"]
+    problems = []
+    if not report.get("isolated"):
+        problems.append("외부 평가: 평가 Python이 격리 모드(-I)로 실행되지 않았다")
+    pk = {k.lower(): v for k, v in (report.get("packages") or {}).items()}
+    for name, want in required.items():
+        info = pk.get(name)
+        if info is None:
+            continue  # 평가 실행에 쓰지 않는 패키지는 버전만 고정 대상 (여기서는 확인하지 않음)
+        if info.get("version") != want:
+            problems.append(f"외부 평가: {name} 버전이 requirements.txt와 다르다 (현재 {info.get('version')}, 필요 {want})")
+        elif not info.get("in_env"):
+            problems.append(f"외부 평가: {name}을 평가 Python 환경 밖에서 읽는다 ({info.get('module_path')})")
+    return problems
+
+
 def config_problems(env: dict, repo_root: Path = REPO_ROOT) -> list[str]:
     d = eval_dir_from(env)
     if not d:
@@ -102,6 +191,8 @@ def config_problems(env: dict, repo_root: Path = REPO_ROOT) -> list[str]:
     py = eval_python(d, env)
     if not py or not Path(py).exists():
         problems.append("외부 평가: pytest가 설치된 Python이 없다 (EVAL_PYTHON 또는 평가 프로젝트 .venv)")
+    elif not problems:
+        problems += package_problems(package_report(d, env, py), required_packages(d))
     return problems
 
 
@@ -413,7 +504,7 @@ class Evaluator:
         return env
 
     def _py(self, args: list[str], timeout: int, extra_env: dict[str, str] | None = None):
-        return subprocess.run([self.python, *args], cwd=self.eval_dir, capture_output=True, text=True,
+        return subprocess.run(python_argv(self.python, args), cwd=self.eval_dir, capture_output=True, text=True,
                               encoding="utf-8", errors="replace", timeout=timeout,
                               env=self._eval_env(extra_env or {}))
 

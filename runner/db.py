@@ -164,7 +164,8 @@ class MysqlClient:
         self.user, self._password, self.host, self.port = user, password, host, port
         self.binary = binary or find_mysql_client()
 
-    def run(self, sql: str, database: str | None = None, timeout: int = 30, delimiter: str | None = None) -> Result:
+    def _exec(self, binary: str, args: list[str], timeout: int, stdin: str | None = None) -> Result:
+        """비밀번호를 임시 옵션 파일(0600)로만 넘겨 mysql·mysqldump를 실행한다."""
         tmpdir = tempfile.mkdtemp(prefix="runner-mysql-")
         opt = Path(tmpdir) / "client.cnf"
         try:
@@ -174,22 +175,38 @@ class MysqlClient:
                 f"password={_quote_option(self._password)}\n"
                 f"host={self.host}\nport={self.port}\n", encoding="utf-8")
             os.chmod(opt, 0o600)
-            cmd = [self.binary, f"--defaults-extra-file={hostfs.for_native_program(opt, self.binary)}",
-                   "--batch", "--raw",
-                   "--skip-column-names", "--connect-timeout=5"]
-            if delimiter:
-                cmd.append(f"--delimiter={delimiter}")  # 트리거처럼 본문에 ;가 있는 문장
-            cmd += ["-e", sql]
-            if database:
-                cmd.append(database)
+            cmd = [binary, f"--defaults-extra-file={hostfs.for_native_program(opt, binary)}", *args]
             env = {k: v for k, v in os.environ.items() if k != "MYSQL_PWD"}
-            p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=env,
+            p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=env, input=stdin,
                                encoding="utf-8", errors="replace")
             err = "\n".join(line for line in p.stderr.splitlines()
                             if "Using a password on the command line" not in line)
             return Result(p.returncode, p.stdout, err.strip())
         finally:
             shutil.rmtree(tmpdir, ignore_errors=True)
+
+    def run(self, sql: str, database: str | None = None, timeout: int = 30, delimiter: str | None = None) -> Result:
+        args = ["--batch", "--raw", "--skip-column-names", "--connect-timeout=5"]
+        if delimiter:
+            args.append(f"--delimiter={delimiter}")  # 트리거처럼 본문에 ;가 있는 문장
+        args += ["-e", sql]
+        if database:
+            args.append(database)
+        return self._exec(self.binary, args, timeout)
+
+    def run_script(self, sql: str, database: str, timeout: int = 300) -> Result:
+        """긴 SQL(덤프 복원)을 표준 입력으로 실행한다(명령줄 길이 제한 회피)."""
+        return self._exec(self.binary, ["--batch", "--connect-timeout=5", database], timeout, stdin=sql)
+
+    def dump(self, database: str, timeout: int = 300) -> Result:
+        """스키마·데이터·루틴·트리거·이벤트 덤프. 같은 상태면 같은 출력이 나오도록 날짜·주석을 빼고 기본 키 순으로 쓴다."""
+        name = "mysqldump.exe" if self.binary.lower().endswith(".exe") else "mysqldump"
+        binary = str(Path(self.binary).with_name(name)) if Path(self.binary).with_name(name).exists() \
+            else (shutil.which("mysqldump") or name)
+        return self._exec(binary, ["--single-transaction", "--routines", "--triggers", "--events",
+                                   "--skip-dump-date", "--skip-comments", "--order-by-primary", "--hex-blob",
+                                   "--no-tablespaces", "--set-gtid-purged=OFF", "--default-character-set=utf8mb4",
+                                   database], timeout)
 
 
 def admin_from_env(env: dict | None = None, binary: str | None = None) -> MysqlClient:
@@ -502,6 +519,49 @@ def run_admin_sql(group: str, role: str, sql: str, *, env: dict | None = None, r
     r = (admin or admin_from_env(env)).run(sql, database=db.name, delimiter=delimiter)
     if not r.ok:
         raise DbCheckError(f"{db.group}: 관리자 SQL 실행 실패 ({r.err})")
+
+
+# ---------------------------------------------------------------- 체크포인트용 덤프·복원 (재개, runner/checkpoint.py)
+
+
+def dump_role_database(group: str, role: str, *, env: dict | None = None, repo_root: Path = REPO_ROOT,
+                       admin: MysqlClient | None = None) -> str:
+    """해당 실험군·역할 DB 하나의 덤프(관리자 계정). 실패하면 DbCheckError."""
+    env = os.environ if env is None else env
+    db = load_all(repo_root, ALL_ROLES)[db_key(group, role)]
+    r = (admin or admin_from_env(env)).dump(db.name)
+    if not r.ok:
+        raise DbCheckError(f"{db.group}: {role} DB 덤프 실패 ({r.err[-300:]})")
+    return r.out
+
+
+def restore_role_database(group: str, role: str, sql: str, *, env: dict | None = None, repo_root: Path = REPO_ROOT,
+                          admin: MysqlClient | None = None, run_id: str | None = None,
+                          log_path: Path = LOG_PATH) -> dict:
+    """해당 실험군·역할 DB만 삭제·재생성하고 덤프를 적재한 뒤, 다시 덤프해 같은지 확인한다(다른 실험군 DB는 건드리지 않는다)."""
+    env = os.environ if env is None else env
+    report: dict = {"event": f"db_restore_{role}", "run_id": run_id, "group": group, "ok": False}
+    try:
+        admin = admin or admin_from_env(env)
+        db = load_all(repo_root, ALL_ROLES)[db_key(group, role)]
+        report["database"] = db.name
+        reset_database(admin, db)
+        if sql.strip():
+            r = admin.run_script(sql, db.name)
+            if not r.ok:
+                raise DbCheckError(f"{db.group}: {role} DB 적재 실패 ({r.err[-300:]})")
+        after = dump_role_database(group, role, env=env, repo_root=repo_root, admin=admin)
+        want, got = hashlib.sha256(sql.encode()).hexdigest(), hashlib.sha256(after.encode()).hexdigest()
+        report.update(expected_sha256=want, restored_sha256=got)
+        if want != got:
+            raise DbCheckError(f"{db.group}: {role} DB 복원 결과가 체크포인트와 다르다")
+        report["ok"] = True
+        return report
+    except DbCheckError as e:
+        report["error"] = str(e)
+        raise
+    finally:
+        log_event(report, _secrets(env), log_path)
 
 
 def check_all(*, env: dict | None = None, repo_root: Path = REPO_ROOT, admin: MysqlClient | None = None,

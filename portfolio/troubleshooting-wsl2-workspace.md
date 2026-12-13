@@ -145,3 +145,7 @@ $ ls -l /mnt/c/.../baseline/build.gradle
 - **플랫폼을 옮기면 가려져 있던 가정이 드러난다.** Windows 마운트가 숨기고 있던 파일 권한, uid, 네트워크 출발지 문제는
   모두 "동작하던 코드"에 숨어 있던 암묵적 가정이었다.
 - **실패 메시지의 종류를 구분한다.** 잘못된 키로 한 테스트가 실제 버그(Codex 인증 변수 이름)를 찾아냈다.
+
+## 관련 문서
+
+- 이후 본 실험 중 이용 한도로 실행이 끊긴 문제와 재개 규칙: [troubleshooting-usage-limit-resume.md](troubleshooting-usage-limit-resume.md), [ADR-001](ADR-001-usage-limit-resume.md)

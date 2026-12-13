@@ -16,9 +16,11 @@
     python3 runner/run_experiment.py --group A --repeat 1 --stages S1-S7       # 본 실험 1회 (README O-15 순서)
     python3 runner/run_experiment.py --group A --repeat 1 --prepare-only       # 작업 공간·DB만 준비
     python3 runner/run_experiment.py --group A --repeat 1 -- <명령>             # 임의 명령(측정 없음)
+    python3 runner/run_experiment.py --resume <RUN_ID> [--intervention-minutes 3]  # 이용 한도 일시 중단 후 재개
 
-종료 코드: 0 정상, 2 DB 준비 실패, 3 Sandbox 점검 실패, 4 작업 공간 파일 시스템, 5 설정·인증 문제,
-          6 실행 중 중단(인증 실패, 이용 한도, 인프라 장애, 모델 사용 불가·불일치, 격리 위반)
+종료 코드: 0 정상, 2 DB 준비 실패, 3 Sandbox 점검 실패, 4 작업 공간 파일 시스템, 5 설정·인증 문제(재개 거부 포함),
+          6 실행 중 중단(인증 실패, 명시적이지 않은 이용 한도, 인프라 장애, 모델 사용 불가·불일치, 격리 위반),
+          7 일시 중단(제공자가 이용 한도를 명시적으로 알림. --resume으로 이어서 실행)
 """
 
 from __future__ import annotations
@@ -134,8 +136,12 @@ def main(argv: list[str] | None = None) -> int:
         if not stream.isatty():
             stream.reconfigure(encoding="utf-8")
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--group", required=True, choices=GROUPS)
-    ap.add_argument("--repeat", required=True, type=int)
+    ap.add_argument("--group", choices=GROUPS)
+    ap.add_argument("--repeat", type=int)
+    ap.add_argument("--resume", metavar="RUN_ID",
+                    help="이용 한도로 일시 중단(종료 코드 7)된 실행을 같은 run_id로 이어서 실행 (실험군·반복·단계는 기록에서 읽는다)")
+    ap.add_argument("--intervention-minutes", type=float,
+                    help="--resume: 재개에 든 관리자 시간(분). 사람 개입 기록(RESUME)에 남긴다")
     ap.add_argument("--prepare-only", action="store_true", help="작업 공간과 DB만 준비하고 Agent는 실행하지 않음")
     ap.add_argument("--stages", help="단계 실행과 측정: S1 · S1,S2 · S1-S7")
     ap.add_argument("--skip-evaluation", action="store_true",
@@ -143,6 +149,14 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("agent_cmd", nargs=argparse.REMAINDER)
     args = ap.parse_args(argv)
     agent_cmd = args.agent_cmd[1:] if args.agent_cmd[:1] == ["--"] else args.agent_cmd
+    if args.resume:
+        if args.stages or args.prepare_only or agent_cmd or args.skip_evaluation or args.group or args.repeat is not None:
+            ap.error("--resume은 다른 실행 옵션과 함께 쓰지 않는다 (실험군·반복·단계·평가 설정은 일시 중단 기록을 따른다)")
+        import stages
+        return stages.resume_stages(args.resume, env=os.environ, repo_root=REPO_ROOT, runs_log=RUNS_LOG,
+                                    intervention_minutes=args.intervention_minutes)
+    if not args.group or args.repeat is None:
+        ap.error("--group과 --repeat가 필요하다 (재개는 --resume <RUN_ID>)")
     if args.stages:
         if agent_cmd or args.prepare_only:
             ap.error("--stages는 명령·--prepare-only와 함께 쓰지 않는다 (Runner가 Claude 명령을 만든다)")
